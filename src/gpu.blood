@@ -56,6 +56,7 @@ shareable extern service Metal {
     fn key_flags(e: u64, flags: u64) = "CGEventSetFlags"
     fn key_post(at: i32, e: u64) = "CGEventPost"
     fn may_press() -> u64 = "CGPreflightPostEventAccess"
+    fn trusted() -> u64 = "AXIsProcessTrusted"
     fn ask_press() -> u64 = "CGRequestPostEventAccess"
     fn let_go(o: u64) = "CFRelease"
     fn nap(us: u32) -> i32 = "usleep"

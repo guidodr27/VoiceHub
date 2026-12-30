@@ -320,13 +320,6 @@ fn Booth.talk(mut b: Booth, x: Shared) needs { Metal, std.sys.Fs } {
     let _ = std.sys.Fs.make_dir_all("${x.home}/prove") ?? ()
     let r = record(path, 48000)
     if r == 0 { b.said = tr("Non riesco a usare il microfono.", "Cannot use the microphone."); return }
-    if may == 0 {
-        // the first time the Mac asks for the permission: what is recorded meanwhile is nothing
-        let _ = Metal.m0(r, sel(c"stop"))
-        Metal.free(r)
-        b.said = tr("Dai il permesso al microfono, poi riprova.", "Allow the microphone, then try again.")
-        return
-    }
     b.mic = r
     b.secs = 0
     b.levels = Vec.filled<f32>(22, 0.0)
@@ -452,6 +445,13 @@ fn Booth.refresh(mut b: Booth, x: Shared, come: Vec<Trial>, sorry: str) needs { 
     for c in come {
         if c.path.ends_with("copia.wav") { b.echo_ = [c.clone()]; b.said = tr("Ecco la prova: se ti convince, salva la voce.", "Here is the trial: if you like it, save the voice.") }
         else { b.trials.push(c.clone()) }
+    }
+    if b.mic != 0 && deaf(b.mic) {
+        // the first time the Mac asks for the permission: what is recorded meanwhile is nothing
+        let _ = Metal.m0(b.mic, sel(c"stop"))
+        Metal.free(b.mic)
+        b.mic = 0
+        b.said = tr("Dai il permesso al microfono, poi riprova.", "Allow the microphone, then try again.")
     }
     if b.mic != 0 {
         push_level(mut b.levels, loudness(b.mic).to_f32())

@@ -6,7 +6,7 @@ struct Said { when: str, secs: f64, text: str }
 /// What the window and the scribe tell each other. `ask` is one of "", "inizia", "basta", "svuota", "file PATH".
 /// `voice` is a recording to get ready to be copied, that comes back in `sample`.
 /// `ear` is the model that listens (0 Orukeet, 1 Whisper) and `tongue` its language, "" to find out by itself.
-struct Talk { ear: u64, tongue: str, level: f64, able: bool, turn: u64, key: u64, clean: bool, ask: str, said: Vec<Said>, fresh: bool, note: str, live: bool, ready: bool, voice: str, sample: Vec<Sample> }
+struct Talk { ear: u64, tongue: str, level: f64, able: bool, turn: u64, key: u64, clean: bool, ask: str, said: Vec<Said>, fresh: bool, note: str, live: bool, heard: bool, ready: bool, voice: str, sample: Vec<Sample> }
 
 /// The keys one can hold to talk, as the keyboard numbers them; 0 is none.
 const KEYS: [u64; 4] = [63, 61, 54, 0]
@@ -72,6 +72,17 @@ fn Sign.show(s: Sign, words: str) needs { Metal } {
 
 /// 0 not asked yet, 1 and 2 refused, 3 given.
 fn mic() -> u64 needs { Metal } { Metal.m1(cls(c"AVCaptureDevice"), sel(c"authorizationStatusForMediaType:"), tx("soun")) }
+
+/// Whether the Mac gives this recording nothing but silence because nobody has said yes yet. The Mac keeps repeating to an
+/// app the first answer it gave, so after a yes `mic` still says 0 until the app is opened again: only the sound tells.
+fn deaf(rec: u64) -> bool needs { Metal } {
+    if mic() != 0 || Metal.seconds(rec, sel(c"currentTime")) < 0.4 { return false }
+    let _ = Metal.m0(rec, sel(c"updateMeters"))
+    Metal.loud(rec, sel(c"peakPowerForChannel:"), 0) < -115.0
+}
+
+/// Whether the Mac lets us press Command + V for the person.
+fn may_write() -> bool needs { Metal } { Metal.trusted() & 255 != 0 || Metal.may_press() & 255 != 0 }
 
 /// Starts recording into `path`, one channel. 0 when it cannot.
 fn record(path: str, rate: u64) -> u64 needs { Metal } {
@@ -162,7 +173,7 @@ fn keep_said(home: str, all: Vec<Said>) -> bool needs { std.sys.Fs } {
 }
 
 /// The models behind dictation, and what is needed while talking.
-struct Scribe { home: str, res: str, probe: str, ear: Vec<Ear>, wide: Vec<Whisper>, editor: Vec<Editor>, tongue: str, sign: Sign, aside: Aside }
+struct Scribe { home: str, res: str, probe: str, ear: Vec<Ear>, wide: Vec<Whisper>, editor: Vec<Editor>, tongue: str, sign: Sign, aside: Aside, asked: bool, until: u64 }
 
 fn tell(talk: std.sync.Mutex<Talk>, s: str) { talk.with { mut t => t.note = s.clone() } }
 
@@ -203,7 +214,7 @@ fn Scribe.words(mut s: Scribe, x: [f32], clean: bool) -> str needs { Metal } {
 fn Scribe.paste(mut s: Scribe, text: str) -> bool needs { Metal, std.sys.Clock } {
     let board = clip(s.probe)
     if s.aside.items != 0 { Metal.free(s.aside.items); s.aside.items = 0 }
-    if Metal.may_press() & 255 == 0 && s.probe.is_empty() { copy_words(board, text); return false }
+    if !may_write() && s.probe.is_empty() { copy_words(board, text); return false }
     let old = set_aside(board)
     copy_words(board, text)
     s.aside = Aside { items: old, count: Metal.m0(board, sel(c"changeCount")), due: std.sys.Clock.now() + 700000000 }
@@ -238,18 +249,10 @@ fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bo
         if may == 1 || may == 2 { tell(talk, tr("Il microfono è bloccato: Impostazioni di Sistema, Privacy e sicurezza, Microfono, VoiceHub.", "The microphone is blocked: System Settings, Privacy & Security, Microphone, VoiceHub.")); return }
         rec = record(path, 16000)
         if rec == 0 { tell(talk, tr("Non riesco a usare il microfono.", "Cannot use the microphone.")); return }
-        if may == 0 {
-            // the first time the Mac asks for the permission: what is recorded meanwhile is nothing
-            tell(talk, tr("Dai il permesso al microfono, poi riprova.", "Allow the microphone, then try again."))
-            Metal.nap(400000)
-            let _ = Metal.m0(rec, sel(c"stop"))
-            Metal.free(rec)
-            let _ = std.sys.Fs.remove(path) ?? ()
-            return
-        }
     }
     let began = std.sys.Clock.now()
     talk.with { mut t => { t.live = true; t.note = ""; t.ask = "" } }
+    s.until = 0
     s.sign.show(" ")
     // the window sleeps between one event and the next: this wakes it, and the bars start at once
     poke()
@@ -257,7 +260,10 @@ fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bo
     let _ = s.heard(Vec.filled<f32>(16000, 0.0))
     if clean && !s.editor.is_empty() { let _ = s.editor[0].tidy("Va bene.") }
     let drop = false
+    let mute = false
     while true {
+        // the first time the Mac asks for the permission: what is recorded meanwhile is nothing
+        if rec != 0 && deaf(rec) { mute = true; break }
         if down(ESC) { drop = true; break }
         if key != 0 && !s.held(key) { break }
         let over = false
@@ -267,10 +273,13 @@ fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bo
         talk.with { mut t => t.level = level }
         Metal.nap(12000)
     }
+    // a short press can end before the silence tells: then the recording is looked at
     if rec != 0 { let _ = Metal.m0(rec, sel(c"stop")); Metal.free(rec) }
+    if rec != 0 && !mute && mic() == 0 { try { mute = true; for y in read_wav(std.sys.Fs.read(path)?)?.x { if y != 0.0 { mute = false; break } } } catch { std.sys.IoError { .. } => {}, std.Malformed { .. } => {} } }
     let took = std.sys.Clock.now() - began
-    talk.with { mut t => { t.live = false; t.level = 0.0 } }
-    if drop || (key != 0 && took < SLIP) { s.sign.show(""); tell(talk, if drop { tr("Annullato.", "Cancelled.") } else { "" }) }
+    talk.with { mut t => { t.live = false; t.level = 0.0; if rec != 0 && !mute { t.heard = true } } }
+    if mute { s.sign.show(""); tell(talk, tr("Dai il permesso al microfono, poi riprova.", "Allow the microphone, then try again.")) }
+    else if drop || (key != 0 && took < SLIP) { s.sign.show(""); tell(talk, if drop { tr("Annullato.", "Cancelled.") } else { "" }) }
     else {
         s.sign.show(tr("Scrivo…", "Writing…"))
         tell(talk, tr("Scrivo…", "Writing…"))
@@ -284,11 +293,30 @@ fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bo
             let ms = (std.sys.Clock.now() - t0) / 1000000
             tell(talk, if there { tr("Scritto in $ms ms.", "Written in $ms ms.") } else if key != 0 { tr("Il testo è copiato: premi Comando + V. Per farlo scrivere da solo dai il permesso Accessibilità.", "The text is copied: press Command + V. To have it typed for you, allow Accessibility.") } else { tr("Fatto in $ms ms: il testo è anche copiato.", "Done in $ms ms: the text is copied too.") })
             s.keep(talk, Said { when: stamp()[0..16].clone(), secs: x.len().to_f64() / 16000.0, text })
+            if key != 0 && !there {
+                // nobody looks at our window while dictating: the sign says what to do, and the Mac asks once for the permission
+                s.sign.show(tr("Premi ⌘V", "Press ⌘V"))
+                s.until = std.sys.Clock.now() + 2500000000
+                if !s.asked { s.asked = true; let _ = Metal.ask_press() }
+            }
         }
-        s.sign.show("")
+        if s.until == 0 { s.sign.show("") }
     }
     // the voice itself is not kept
     if s.probe.is_empty() { let _ = std.sys.Fs.remove(path) ?? () }
+}
+
+/// Half a second of listening, so that the Mac asks for the permission if it has to.
+fn Scribe.ask_mic(s: Scribe, talk: std.sync.Mutex<Talk>) needs { Metal, std.sys.Fs } {
+    let path = "${s.home}/dettatura.wav"
+    let rec = record(path, 16000)
+    if rec == 0 { return }
+    Metal.nap(700000)
+    let mute = deaf(rec)
+    let _ = Metal.m0(rec, sel(c"stop"))
+    Metal.free(rec)
+    let _ = std.sys.Fs.remove(path) ?? ()
+    if !mute { talk.with { mut t => t.heard = true } }
 }
 
 /// Words of a sound file, exactly as said.
@@ -317,7 +345,7 @@ fn poke() needs { Metal } {
 
 /// The dictation's own thread: watches the key and does what the window asks.
 fn scribe(home: str, res: str, talk: std.sync.Mutex<Talk>, sign: Sign, probe: str) needs { Metal, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let s = Scribe { home: home.clone(), res: res.clone(), probe: probe.clone(), ear: [], wide: [], editor: [], tongue: "", sign, aside: Aside { items: 0, count: 0, due: 0 } }
+    let s = Scribe { home: home.clone(), res: res.clone(), probe: probe.clone(), ear: [], wide: [], editor: [], tongue: "", sign, aside: Aside { items: 0, count: 0, due: 0 }, asked: false, until: 0 }
     let seen: u64 = 0
     let bad = ""
     // a key already held when the app opens does not count
@@ -348,9 +376,11 @@ fn scribe(home: str, res: str, talk: std.sync.Mutex<Talk>, sign: Sign, probe: st
             else { s.session(talk, key, clean); held = s.held(key) }
         }
         else if ask == "inizia" { s.session(talk, 0, clean) }
+        else if ask == "permesso" { s.ask_mic(talk) }
         else if ask == "svuota" { talk.with { mut t => { t.said = []; t.fresh = true; t.note = tr("Elenco svuotato.", "List emptied.") } }; let _ = keep_said(home, []) }
         else if ask.starts_with("file ") { s.file(talk, ask[5..ask.len()]) }
         s.restore()
+        if s.until != 0 && std.sys.Clock.now() > s.until { s.until = 0; s.sign.show("") }
         before = held
         Metal.drain(pool)
         Metal.nap(if key == 0 { 100000 } else { 20000 })
@@ -443,6 +473,7 @@ fn Page.keep(mut p: Page, sel: [u64], x: Shared) needs { Metal, std.sys.Fs } {
 fn Page.refresh(mut p: Page, talk: std.sync.Mutex<Talk>, beat: u64) needs { Metal } {
     let was = p.live
     let level: f64 = 0.0
+    let heard = false
     talk.with { mut t => {
         if t.fresh || beat == 0 { p.said = t.said.clone(); t.fresh = false }
         p.live = t.live
@@ -453,15 +484,16 @@ fn Page.refresh(mut p: Page, talk: std.sync.Mutex<Talk>, beat: u64) needs { Meta
         p.ready = t.ready
         p.note = t.note.clone()
         level = t.level
+        heard = t.heard
     } }
     if p.live != was { p.hud.show(p.live); p.levels = Vec.filled<f32>(26, 0.0) }
     if p.live { push_level(mut p.levels, level.to_f32()); p.hud.push(level) }
     // permissions change rarely: a look every few turns is enough
-    if beat % 8 == 0 { p.grant = p.able && !(mic() == 3 && (p.key == 0 || Metal.may_press() & 255 != 0)) }
+    if beat % 8 == 0 { p.grant = p.able && !((mic() == 3 || heard) && (p.key == 0 || may_write())) }
 }
 
 fn first_talk(home: str) -> Talk needs { std.sys.Fs } {
-    let t = Talk { ear: 0, tongue: "", level: 0.0, able: false, turn: 1, key: FN_KEY, clean: true, ask: "", said: old_said(home), fresh: true, note: "", live: false, ready: false, voice: "", sample: [] }
+    let t = Talk { ear: 0, tongue: "", level: 0.0, able: false, turn: 1, key: FN_KEY, clean: true, ask: "", said: old_said(home), fresh: true, note: "", live: false, heard: false, ready: false, voice: "", sample: [] }
     try {
         let q = std.json.Value.parse_bytes(std.sys.Fs.read("$home/dettatura.json") ?? [])?
         t.key = number_of(q, "key", 63.0).to_u64()

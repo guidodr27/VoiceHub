@@ -4,7 +4,7 @@ Package {
     entry: "voce.main"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["MTLCreateSystemDefaultDevice", "objc_*", "sel_registerName", "memcpy", "write", "read", "_exit", "open", "close", "mmap", "lseek", "cblas_sgemv", "cblas_sgemm", "getenv", "atoi", "usleep", "CGEventSourceKeyState", "CGEventCreateKeyboardEvent", "CGEventSetFlags", "CGEventPost", "CGPreflightPostEventAccess", "CGRequestPostEventAccess", "CFRelease"]
-        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "AppKit", "Accelerate", "AVFoundation"] }
+        symbols: ["MTLCreateSystemDefaultDevice", "objc_*", "sel_registerName", "memcpy", "write", "read", "_exit", "open", "close", "mmap", "lseek", "cblas_sgemv", "cblas_sgemm", "getenv", "atoi", "usleep", "CGEventSourceKeyState", "CGEventCreateKeyboardEvent", "CGEventSetFlags", "CGEventPost", "CGPreflightPostEventAccess", "CGRequestPostEventAccess", "AXIsProcessTrusted", "CFRelease"]
+        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "ApplicationServices", "AppKit", "Accelerate", "AVFoundation"] }
     }
 }
