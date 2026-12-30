@@ -24,7 +24,7 @@ macOS asks for both, and only you can say yes:
 - **Microphone**, to hear you.
 - **Accessibility**, to type the words where your cursor is. Without it the text is only copied: press Command + V.
 
-If VoiceHub is already switched on under Accessibility but nothing is typed, remove it with − and add it again. This can happen after an update, because the app is not signed by Apple yet.
+After an update you may have to say yes again, because the app is not signed by Apple yet: macOS ties the permission to one exact build. The app clears its own old entry and asks by itself.
 
 ## What it does
 

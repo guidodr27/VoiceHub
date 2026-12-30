@@ -241,7 +241,7 @@ fn Scribe.keep(s: Scribe, talk: std.sync.Mutex<Talk>, one: Said) needs { Metal, 
 }
 
 /// Listens until the key is let go (or the button pressed again), then writes. `key` is 0 when started from the window.
-fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bool) needs { Metal, std.sys.Fs, std.sys.Clock } {
+fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bool) needs { Metal, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let path = if s.probe.is_empty() { "${s.home}/dettatura.wav" } else { "${s.probe}/detta.wav" }
     let rec: u64 = 0
     if s.probe.is_empty() {
@@ -297,13 +297,23 @@ fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bo
                 // nobody looks at our window while dictating: the sign says what to do, and the Mac asks once for the permission
                 s.sign.show(tr("Premi ⌘V", "Press ⌘V"))
                 s.until = std.sys.Clock.now() + 2500000000
-                if !s.asked { s.asked = true; let _ = Metal.ask_press() }
+                if !s.asked { s.ask_write() }
             }
         }
         if s.until == 0 { s.sign.show("") }
     }
     // the voice itself is not kept
     if s.probe.is_empty() { let _ = std.sys.Fs.remove(path) ?? () }
+}
+
+/// Asks the Mac for the permission to type. The Mac ties a yes to one exact build of an app that Apple has not signed: after an
+/// update the switch is still on and counts for nothing, so our own old line goes first. It touches no other app.
+fn Scribe.ask_write(mut s: Scribe) needs { Metal, std.sys.Process } {
+    if !s.probe.is_empty() || may_write() { return }
+    if s.asked { open_url(Metal.m1(cls(c"NSURL"), sel(c"URLWithString:"), tx("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))); return }
+    s.asked = true
+    try { let _ = std.sys.Process.run_status(std.sys.Command { args: ["reset", "Accessibility", "tech.indexedai.voicehub"], ..std.sys.command("/usr/bin/tccutil") })? } catch { std.sys.IoError { .. } => {} }
+    let _ = Metal.ask_press()
 }
 
 /// Half a second of listening, so that the Mac asks for the permission if it has to.
@@ -376,7 +386,7 @@ fn scribe(home: str, res: str, talk: std.sync.Mutex<Talk>, sign: Sign, probe: st
             else { s.session(talk, key, clean); held = s.held(key) }
         }
         else if ask == "inizia" { s.session(talk, 0, clean) }
-        else if ask == "permesso" { s.ask_mic(talk) }
+        else if ask == "permesso" { if mic() == 0 { s.ask_mic(talk) }; if key != 0 { s.ask_write() } }
         else if ask == "svuota" { talk.with { mut t => { t.said = []; t.fresh = true; t.note = tr("Elenco svuotato.", "List emptied.") } }; let _ = keep_said(home, []) }
         else if ask.starts_with("file ") { s.file(talk, ask[5..ask.len()]) }
         s.restore()

@@ -3,7 +3,7 @@
 # SIGN="Developer ID Application: ..." signs it for distribution; NOTARY=notarytool-profile also has Apple check it.
 set -e
 cd "$(dirname "$0")"
-V=4.0.1; N=7; A=build/VoiceHub.app; R="$A/Contents/Resources"
+V=4.0.2; N=8; A=build/VoiceHub.app; R="$A/Contents/Resources"
 BLOOD=$(command -v blood || echo "$HOME/.blood/bin/blood")
 [ -x "$BLOOD" ] || { echo "Blood is missing: see https://blood-lang.org" >&2; exit 1; }
 mkdir -p build; (cd src && "$BLOOD" build --release -o ../build/voicehub)

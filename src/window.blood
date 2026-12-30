@@ -411,14 +411,11 @@ fn Win.act(mut w: Win, move m: Msg, x: Shared) needs { Metal, std.sys.Fs } {
         .Sound => { let path = if x.probe.is_empty() { choose_file(tr("Scegli l'audio da trascrivere.", "Choose the sound to transcribe.")) } else { "${x.probe}/detta.wav" }; if !path.is_empty() { x.talk.with { mut q => q.ask = "file $path" } } }
         .Grant => {
             // the Mac shows its own requests; only the person at the Mac can say yes
-            let place = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
             let how = mic()
-            if how == 0 { x.talk.with { mut q => if !q.heard { q.ask = "permesso" } } }
-            if how == 1 || how == 2 { open_url(Metal.m1(cls(c"NSURL"), sel(c"URLWithString:"), tx("${place}Microphone"))) }
-            else if w.page_.key != 0 && !may_write() {
-                let _ = Metal.ask_press()
-                open_url(Metal.m1(cls(c"NSURL"), sel(c"URLWithString:"), tx("${place}Accessibility")))
-                tell(x.talk, tr("Accendi VoiceHub in Accessibilità. Se è già acceso, toglilo con − e riaggiungilo.", "Switch on VoiceHub under Accessibility. Already on? Remove it with − and add it again."))
+            if how == 1 || how == 2 { open_url(Metal.m1(cls(c"NSURL"), sel(c"URLWithString:"), tx("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"))) }
+            else {
+                x.talk.with { mut q => q.ask = "permesso" }
+                if w.page_.key != 0 && !may_write() { tell(x.talk, tr("Accendi VoiceHub in Accessibilità, poi riprova.", "Switch on VoiceHub under Accessibility, then try again.")) }
             }
         }
         .Copy { text } => { copy_words(clip(x.probe), text); tell(x.talk, tr("Copiato.", "Copied.")) }
