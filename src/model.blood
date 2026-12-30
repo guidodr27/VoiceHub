@@ -1,0 +1,453 @@
+namespace voce
+
+/// A product with a table of the model, kept in its 16-bit form, or in 8 bits (`light`) with the scales at `z`.
+@derive(Copy)
+struct Dense { w: At, b: At, has: bool, k: u64, n: u64, light: bool = false, z: At = At { b: 0 } }
+
+@derive(Copy)
+struct Layer { n0: At, q: Dense, k: Dense, v: Dense, o: Dense, n1: At, gate: Dense, up: Dense, down: Dense }
+
+/// A stack of layers and what they remember; `turn` is the table of places, if they use it.
+struct Stack { l: Vec<Layer>, last: At, h: u64, f: u64, turns: bool }
+
+struct Model {
+    g: Gpu, w: Weights, main: Stack, rest: Stack, ear: Stack, brush: Stack
+    ear_in: Dense, ear_out: Dense, cond: Dense, x_in: Dense, x_out: Dense, fsq0: Dense, fsq1: Dense, fuse: Dense, to0: Dense, to1: Dense, stop0: Dense, stop1: Dense
+    marker: At, places: At, tables: u64
+}
+
+const TEN_K: f64 = 10000.0
+const HEAD: u64 = 2048
+/// The longest run of rows remembered: prompt, text and speech together.
+const LONGEST: u64 = 4096
+
+fn dense(w: Weights, name: str, k: u64, n: u64, has: bool) -> Dense needs { Metal } {
+    let a = w.get("$name.weight")
+    Dense { w: a, b: if has { w.get("$name.bias") } else { a }, has, k, n }
+}
+
+fn stack(w: Weights, name: str, count: u64, h: u64, f: u64, turns: bool) -> Stack needs { Metal } {
+    let l: Vec<Layer> = []
+    for i in 0..count {
+        let n = "$name.layers.$i"
+        l.push(Layer {
+            n0: w.get("$n.input_layernorm.weight"), q: dense(w, "$n.self_attn.q_proj", h, 2048, false), k: dense(w, "$n.self_attn.k_proj", h, 256, false), v: dense(w, "$n.self_attn.v_proj", h, 256, false)
+            o: dense(w, "$n.self_attn.o_proj", 2048, h, false), n1: w.get("$n.post_attention_layernorm.weight")
+            gate: dense(w, "$n.mlp.gate_proj", h, f, false), up: dense(w, "$n.mlp.up_proj", h, f, false), down: dense(w, "$n.mlp.down_proj", f, h, false)
+        })
+    }
+    Stack { l, last: w.get("$name.norm.weight"), h, f, turns }
+}
+
+const STRETCH: [f64; 64] = [0.9977997200264581, 1.014658295992452, 1.0349680404997148, 1.059429246056193, 1.0888815016813513, 1.1243301355211495, 1.166977103606075, 1.2182568066927284, 1.2798772354275727, 1.3538666751582975, 1.4426259039919596, 1.5489853358570191, 1.6762658237220625, 1.8283407612492941, 2.0096956085876183, 2.225478927469756, 2.481536379650452, 2.784415934557119, 3.1413289096347365, 3.560047844772632, 4.048719380066383, 4.615569542115128, 5.2684819496549835, 6.014438591970396, 6.858830049237097, 7.804668263503327, 8.851768731513417, 9.99600492938444, 11.228766118181639, 12.536757560834843, 13.902257701387796, 15.303885189125953, 16.717837610115794, 18.119465097853947, 19.484965238406907, 20.792956681060105, 22.02571786985731, 23.16995406772833, 24.217054535738416, 25.16289275000465, 26.007284207271347, 26.753240849586767, 27.40615325712662, 27.973003419175363, 28.461674954469114, 28.880393889607006, 29.237306864684626, 29.540186419591297, 29.79624387177199, 30.01202719065413, 30.193382037992453, 30.34545697551969, 30.47273746338473, 30.579096895249787, 30.66785612408345, 30.741845563814174, 30.80346599254902, 30.85474569563567, 30.897392663720595, 30.932841297560394, 30.962293553185553, 30.986754758742034, 31.007064503249293, 31.02392307921529]
+
+fn Model.open(g: Gpu, dir: str) -> Model needs { Metal, std.sys.Fs } fails { std.Malformed, std.json.Bad } {
+    // half the memory where there is little of it: below 12 GB the whole model would leave no room for the rest
+    let asked = from_c(Metal.getenv(c"VOICEHUB_LEGGERO"))
+    let light = asked == "1" || (asked != "0" && Metal.m0(Metal.m0(cls(c"NSProcessInfo"), sel(c"processInfo")), sel(c"physicalMemory")) < 12000000000)
+    let w = Weights.open(g, "$dir/model.safetensors", light)?
+    let turns: Vec<f32> = []
+    for p in 0..LONGEST {
+        for s in 0..2u64 { for i in 0..64u64 {
+            let a = p.to_f64() / STRETCH[i] / TEN_K.pow(i.to_f64() / 64.0)
+            turns.push(if s == 0 { a.cos().to_f32() } else { a.sin().to_f32() })
+        } }
+    }
+    let e = "feat_decoder.estimator"
+    let mark: Vec<f32> = w.wide("feat_encoder.special_token", 0, 1024)
+    let m = Model {
+        g, main: stack(w, "base_lm", 28, 2048, 6144, true), rest: stack(w, "residual_lm", 8, 2048, 6144, false)
+        ear: stack(w, "feat_encoder.encoder", 12, 1024, 4096, true), brush: stack(w, "$e.decoder", 12, 1024, 4096, true)
+        ear_in: dense(w, "feat_encoder.in_proj", 64, 1024, true), ear_out: dense(w, "enc_to_lm_proj", 1024, 2048, true)
+        cond: dense(w, "$e.cond_proj", 64, 1024, true), x_in: dense(w, "$e.in_proj", 64, 1024, true), x_out: dense(w, "$e.out_proj", 1024, 64, true)
+        fsq0: dense(w, "fsq_layer.in_proj", 2048, 512, true), fsq1: dense(w, "fsq_layer.out_proj", 512, 2048, true), fuse: dense(w, "fusion_concat_proj", 4096, 2048, true)
+        to0: dense(w, "lm_to_dit_proj", 2048, 1024, true), to1: dense(w, "res_to_dit_proj", 2048, 1024, true), stop0: dense(w, "stop_proj", 2048, 2048, true), stop1: dense(w, "stop_head", 2048, 2, false)
+        marker: g.load(mark), places: g.load(turns), tables: 0, w
+    }
+    if light { m.lighten("$dir/leggero.bin")? }
+    m
+}
+
+/// Room for one light table and its scales, in whole pages.
+fn Dense.room(d: Dense) -> u64 { (d.n * d.k + d.n * d.k / 32 + 16383) / 16384 * 16384 }
+
+/// Swaps the big tables with others of 8 bits, that are made once and kept in `path`. Where that cannot be done the model stays whole.
+fn Model.lighten(mut m: Model, path: str) needs { Metal, std.sys.Fs } fails { std.Malformed } {
+    let size: u64 = 0
+    for s in [m.main.l.clone(), m.rest.l.clone(), m.ear.l.clone(), m.brush.l.clone()] { for l in s { for d in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down] { size += d.room() } } }
+    let fresh = size_of(path) != size
+    let raw = "$path.nuovo"
+    if fresh {
+        let files = Metal.m0(cls(c"NSFileManager"), sel(c"defaultManager"))
+        let disk = Metal.m2(files, sel(c"attributesOfFileSystemForPath:error:"), Metal.m0(tx(path), sel(c"stringByDeletingLastPathComponent")), 0)
+        let free = if disk == 0 { 0u64 } else { Metal.m0(Metal.m1(disk, sel(c"objectForKey:"), tx("NSFileSystemFreeSize")), sel(c"unsignedLongLongValue")) }
+        if free < size + 2000000000 { return }
+        let _ = std.sys.Fs.remove(path) ?? ()
+        try { std.sys.Fs.write(raw, [])? } catch { std.sys.IoError { .. } => { return } }
+    }
+    let fd: i32 = 0
+    provide { std.mem.Arena } { fd = Metal.open(std.ffi.CStr.from_str(if fresh { raw } else { path })?, if fresh { 2 } else { 0 }) }
+    if fd < 0 { return }
+    if fresh { let _ = Metal.seek(fd, (size - 1).to_i64(), 0); if Metal.say(fd, "\0", 1) != 1 { let _ = Metal.close(fd); return } }
+    let base = Metal.map(0, size, if fresh { 3 } else { 1 }, 1, fd, 0)
+    let _ = Metal.close(fd)
+    if base == std.u64.MAX { return }
+    let at = base
+    let stacks: Vec<Vec<Layer>> = []
+    for s in [m.main.l.clone(), m.rest.l.clone(), m.ear.l.clone(), m.brush.l.clone()] {
+        let out: Vec<Layer> = []
+        for l in s {
+            let pool = Metal.pool()
+            let w = m.g.work()
+            let t: Vec<Dense> = []
+            for d in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down] {
+                let b = Metal.m4(m.g.dev, sel(c"newBufferWithBytesNoCopy:length:options:deallocator:"), at, d.room(), 0, 0)
+                if b == 0 { stop("the card cannot see the light weights") }
+                let y = At { b }
+                let z = At { b, o: d.n * d.k }
+                if fresh { w.run(m.g.p.lighten, [d.w, y, z], [d.k.to_i32(), 0, 0, 0, 0, 0, 0, 0], d.k / 64, d.n, 32) }
+                t.push(Dense { w: y, b: if d.has { d.b } else { y }, has: d.has, k: d.k, n: d.n, light: true, z })
+                at += d.room()
+            }
+            w.send()
+            w.wait()
+            Metal.drain(pool)
+            // the whole tables have windows of their own (see Weights.open): let go, they stop taking memory
+            for d in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down] { Metal.free(d.w.b) }
+            out.push(Layer { n0: l.n0, q: t[0], k: t[1], v: t[2], o: t[3], n1: l.n1, gate: t[4], up: t[5], down: t[6] })
+        }
+        stacks.push(out)
+    }
+    // only a finished file takes the good name
+    if fresh { let _ = Metal.m3(Metal.m0(cls(c"NSFileManager"), sel(c"defaultManager")), sel(c"moveItemAtPath:toPath:error:"), tx(raw), tx(path), 0) }
+    m.main.l = stacks[0].clone()
+    m.rest.l = stacks[1].clone()
+    m.ear.l = stacks[2].clone()
+    m.brush.l = stacks[3].clone()
+}
+
+/// A run of the model's own numbers, widened, for the few that the processor uses itself.
+fn Weights.wide(w: Weights, name: str, from: u64, n: u64) -> Vec<f32> needs { Metal } {
+    let a = w.get(name)
+    let raw = Vec.filled<u8>(n * 2, 0)
+    let _ = Metal.get_bytes(mut raw, Metal.m0(a.b, sel(c"contents")) + a.o + from * 2, n * 2)
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n { out.push(std.f32.from_bits((raw[i * 2].to_u32() << 16) | (raw[i * 2 + 1].to_u32() << 24))) }
+    out
+}
+
+fn more(mut v: Vec<f32>, xs: [f32]) { for x in xs { v.push(x) } }
+
+/// The meaning of one piece of text.
+fn Model.word(m: Model, id: u64) -> Vec<f32> needs { Metal } { m.w.wide("base_lm.embed_tokens.weight", id * HEAD, HEAD) }
+
+/// y = x * d, for `rows` rows that start `step` numbers apart. Does not fence.
+fn Work.dense(w: Work, d: Dense, x: At, y: At, rows: u64, step: u64) needs { Metal } {
+    let p = [rows.to_i32(), d.k.to_i32(), d.n.to_i32(), step.to_i32(), if d.has { 1 } else { 0 }]
+    if d.light {
+        if rows == 1 { w.run(w.g.p.vec8, [x, d.w, y, d.b, d.z], p, (d.n + 31) / 32, 1, 128) } else { w.run(w.g.p.mul_light, [x, d.w, y, d.b, d.z], p, d.n / 16, (rows + 31) / 32, 32) }
+    } else if rows == 1 && d.k % 128 == 0 { w.run(w.g.p.vec, [x, d.w, y, d.b], p, (d.n + 31) / 32, 1, 128) } else { w.run(w.g.p.mul, [x, d.w, y, d.b], p, (d.n + 63) / 64, (rows + 31) / 32, 128) }
+}
+
+fn Work.all(w: Work, pipe: u64, bufs: [At], n: u64) needs { Metal } { w.run(pipe, bufs, [n.to_i32(), 0, 0, 0, 0, 0, 0, 0], (n + 255) / 256, 1, 256) }
+
+fn Work.norm(w: Work, x: At, by: At, y: At, rows: u64, n: u64) needs { Metal } { w.run(w.g.p.norm, [x, by, y], [n.to_i32(), 0, 0, 0, 0, 0, 0, 0], rows, 1, 32) }
+
+/// Scratch for one stack and up to `rows` rows at a time.
+struct Bench { a: At, b: At, q: At, y: At, g0: At, g1: At, k: At, v: At }
+
+fn Bench.new(g: Gpu, rows: u64, h: u64, f: u64, memory: u64) -> Bench needs { Metal } {
+    Bench { a: g.buffer(rows * h), b: g.buffer(rows * h), q: g.buffer(rows * 2048), y: g.buffer(rows * 2048), g0: g.buffer(rows * f), g1: g.buffer(rows * f), k: g.buffer(memory * 256), v: g.buffer(memory * 256) }
+}
+
+fn Bench.free(move s: Bench) needs { Metal } { for a in [s.a, s.b, s.q, s.y, s.g0, s.g1, s.k, s.v] { Metal.free(a.b) } }
+
+/// Runs `x` through every layer, in place. `group` 0: rows follow `first` earlier ones and look back only, with memory per layer of `room` rows.
+/// Otherwise rows form separate groups that see all of themselves.
+fn Work.stack(w: Work, m: Model, s: Stack, t: Bench, x: At, rows: u64, group: u64, first: u64, room: u64) needs { Metal } {
+    let p = w.g.p
+    for i in 0..s.l.len() {
+        let l = s.l[i]
+        let k = if group == 0 { t.k.plus(i * room * 256) } else { t.k }
+        let v = if group == 0 { t.v.plus(i * room * 256) } else { t.v }
+        w.norm(x, l.n0, t.a, rows, s.h)
+        w.fence()
+        w.dense(l.q, t.a, t.q, rows, s.h)
+        w.dense(l.k, t.a, k.plus(first * 256), rows, s.h)
+        w.dense(l.v, t.a, v.plus(first * 256), rows, s.h)
+        w.fence()
+        if s.turns {
+            let span = if group == 0 { rows } else { group }
+            w.run(p.rope, [t.q, m.places], [rows.to_i32(), 16, first.to_i32(), span.to_i32()], rows * 4, 1, 256)
+            w.run(p.rope, [k.plus(first * 256), m.places], [rows.to_i32(), 2, first.to_i32(), span.to_i32()], (rows + 1) / 2, 1, 256)
+            w.fence()
+        }
+        w.run(p.attend, [t.q, k, v, t.y], [rows.to_i32(), group.to_i32(), first.to_i32(), if group == 0 { 1 } else { 0 }], 4, rows, 128)
+        w.fence()
+        w.dense(l.o, t.y, t.b, rows, 2048)
+        w.fence()
+        w.all(p.add, [x, t.b, x], rows * s.h)
+        w.fence()
+        w.norm(x, l.n1, t.a, rows, s.h)
+        w.fence()
+        w.dense(l.gate, t.a, t.g0, rows, s.h)
+        w.dense(l.up, t.a, t.g1, rows, s.h)
+        w.fence()
+        w.all(p.gated, [t.g0, t.g1, t.g0], rows * s.f)
+        w.fence()
+        w.dense(l.down, t.g0, t.b, rows, s.f)
+        w.fence()
+        w.all(p.add, [x, t.b, x], rows * s.h)
+        w.fence()
+    }
+}
+
+/// The moments of the flow and their fingerprints: one row of 1024 per step that moves.
+struct Flow { t: At, dt: Vec<f32> }
+
+fn Model.flow(m: Model, wanted: u64) -> Flow needs { Metal } {
+    let steps = std.num.max(wanted, 2)
+    let g = m.g
+    let span: Vec<f32> = []
+    for i in 0..steps + 1 { let u = 1.0 - i.to_f64() / steps.to_f64(); span.push((u + (std.f64.PI / 2.0 * u).cos() - 1.0 + u).to_f32()) }
+    // the first 4% of the steps, one at least, move nothing: their moments are only used up
+    let still_steps = std.num.max(1, (steps + 1) * 4 / 100)
+    let t = span[0]
+    for i in 1..still_steps + 1 { t = t - (t - span[i]) }
+    let marks: Vec<f32> = []
+    let dts: Vec<f32> = []
+    for i in still_steps + 1..steps + 1 {
+        let dt = t - span[i]
+        for half in 0..2u64 { for j in 0..512u64 {
+            let a = 1000.0 * t.to_f64() * (-TEN_K.ln() / 511.0 * j.to_f64()).exp()
+            marks.push(if half == 0 { a.sin().to_f32() } else { a.cos().to_f32() })
+        } }
+        dts.push(dt)
+        t = t - dt
+    }
+    let n = steps - still_steps
+    let still: Vec<f32> = []
+    for j in 0..1024u64 { still.push(if j < 512 { 0.0 } else { 1.0 }) }
+    let e = "feat_decoder.estimator"
+    let x = g.load(marks)
+    let z = g.load(still)
+    let a = g.buffer(n * 1024)
+    let b = g.buffer(n * 1024)
+    let c = g.buffer(n * 1024)
+    let w = g.work()
+    w.dense(dense(m.w, "$e.time_mlp.linear_1", 1024, 1024, true), x, a, n, 1024)
+    w.fence()
+    w.all(g.p.silu, [a, a], n * 1024)
+    w.fence()
+    w.dense(dense(m.w, "$e.time_mlp.linear_2", 1024, 1024, true), a, b, n, 1024)
+    // the same unmoving row for every step
+    w.dense(dense(m.w, "$e.delta_time_mlp.linear_1", 1024, 1024, true), z, c, n, 0)
+    w.fence()
+    w.all(g.p.silu, [c, c], n * 1024)
+    w.fence()
+    w.dense(dense(m.w, "$e.delta_time_mlp.linear_2", 1024, 1024, true), c, a, n, 1024)
+    w.fence()
+    let out = g.buffer(n * 1024)
+    w.all(g.p.add, [a, b, out], n * 1024)
+    w.send()
+    w.wait()
+    for o in [x, z, a, b, c] { Metal.free(o.b) }
+    Flow { t: out, dt: dts }
+}
+
+/// What to say and how: the voice as 256 numbers per 160 ms, its words, the new words.
+struct Order { voice_end: Vec<f32>, voice_start: Vec<f32>, words: Vec<u64>, max: u64, cfg: f32, noise: Vec<f32> }
+
+/// The speech as a sketch, 256 numbers per 160 ms, the last three pieces of the voice first.
+struct Sketch { z: Vec<f32>, skip: u64, pieces: u64, first: f64, loop_: f64 }
+
+fn Model.speak(m: Model, f: Flow, o: Order, watch: Watch, mine: u64) -> Sketch needs { Metal, std.sys.Clock } {
+    let g = m.g
+    let p = g.p
+    let clock = std.sys.Clock.now()
+    // rows: 103, the voice, 104, words, 101, the voice again
+    let na = o.voice_start.len() / 256
+    let nb = o.voice_end.len() / 256
+    let nw = o.words.len()
+    let head = if na > 0 { na + 2 } else { 0 }
+    let n = head + nw + 1 + nb
+    // `Engine.say` has already cut the text to what fits
+    let room = n + o.max + 2
+    let heard = na + nb
+    let feat: Vec<f32> = []
+    feat.append_copy(o.voice_start)
+    feat.append_copy(o.voice_end)
+    let emb: Vec<f32> = []
+    if heard > 0 {
+        let t = Bench.new(g, heard * 5, 1024, 4096, heard * 5)
+        let a = g.load(feat)
+        let b = g.buffer(heard * 4 * 1024)
+        let e = g.buffer(heard * 5 * 1024)
+        let y = g.buffer(heard * HEAD)
+        let w = g.work()
+        w.dense(m.ear_in, a, b, heard * 4, 64)
+        w.fence()
+        w.all(p.five, [m.marker, b, e], heard * 5 * 1024)
+        w.fence()
+        w.stack(m, m.ear, t, e, heard * 5, 5, 0, 0)
+        w.norm(e, m.ear.last, t.a, heard * 5, 1024)
+        w.fence()
+        w.dense(m.ear_out, t.a, y, heard, 5120)
+        w.send()
+        w.wait()
+        emb = g.get(y, heard * HEAD)
+        for q in [a, b, e, y] { Metal.free(q.b) }
+        t.free()
+    }
+    let voice: Vec<bool> = []
+    let x: Vec<f32> = []
+    if na > 0 {
+        x.append_move(m.word(103)); voice.push(false)
+        more(mut x, emb[0..na * HEAD])
+        for _i in 0..na { voice.push(true) }
+        x.append_move(m.word(104)); voice.push(false)
+    }
+    for id in o.words { x.append_move(m.word(id)); voice.push(false) }
+    x.append_move(m.word(101)); voice.push(false)
+    more(mut x, emb[na * HEAD..heard * HEAD])
+    for _i in 0..nb { voice.push(true) }
+
+    // the whole prompt at once
+    let tm = Bench.new(g, n, HEAD, 6144, 28 * room)
+    let tr = Bench.new(g, n, HEAD, 6144, 8 * room)
+    let h = g.load(x)
+    let out = g.buffer(n * HEAD)
+    let mid = g.buffer(n * 512)
+    let fq = g.buffer(n * HEAD)
+    let w0 = g.work()
+    w0.stack(m, m.main, tm, h, n, 0, 0, room)
+    w0.norm(h, m.main.last, out, n, HEAD)
+    w0.fence()
+    w0.dense(m.fsq0, out, mid, n, HEAD)
+    w0.fence()
+    w0.all(p.fsq, [mid, mid], n * 512)
+    w0.fence()
+    w0.dense(m.fsq1, mid, fq, n, 512)
+    w0.send()
+    w0.wait()
+    let plain = g.get(out, n * HEAD)
+    let coded = g.get(fq, n * HEAD)
+    let both: Vec<f32> = Vec.with_capacity<f32>(n * HEAD * 2)
+    for r in 0..n {
+        let a = r * HEAD
+        if voice[r] { more(mut both, coded[a..a + HEAD]); more(mut both, x[a..a + HEAD]) }
+        else { more(mut both, plain[a..a + HEAD]); for _i in 0..HEAD { both.push(0.0) } }
+    }
+    let cat = g.load(both)
+    let r0 = g.buffer(n * HEAD)
+    let w1 = g.work()
+    w1.dense(m.fuse, cat, r0, n, HEAD * 2)
+    w1.fence()
+    w1.stack(m, m.rest, tr, r0, n, 0, 0, room)
+    w1.norm(r0, m.rest.last, out, n, HEAD)
+    w1.send()
+    w1.wait()
+
+    // then one piece of 160 ms at a time; two are always on their way, so the card never waits for the processor
+    let pair = g.buffer(HEAD * 2)
+    g.put(pair, if voice[n - 1] { coded[(n - 1) * HEAD..n * HEAD] } else { plain[(n - 1) * HEAD..n * HEAD] })
+    let rh = g.load(g.get(out.plus((n - 1) * HEAD), HEAD))
+    let noise = g.load(o.noise)
+    let keep = g.buffer((o.max + 1) * 256)
+    if nb > 0 { g.put(keep, o.voice_end[(nb - 1) * 256..nb * 256]) }
+    let said = g.buffer(o.max * 2)
+    let mu = g.buffer(HEAD)
+    let c4 = g.buffer(4 * 1024)
+    let x4 = g.buffer(4 * 1024)
+    let xx = g.buffer(256)
+    let seat = g.buffer(22 * 1024)
+    let ff = g.buffer(512)
+    let ear = g.buffer(5 * 1024)
+    let lm = g.buffer(HEAD)
+    let rs = g.buffer(HEAD)
+    let s0 = g.buffer(HEAD)
+    let tb = Bench.new(g, 22, 1024, 4096, 22)
+    let first = (std.sys.Clock.now() - clock).to_f64() / 1.0e9
+    let clock2 = std.sys.Clock.now()
+    let made: u64 = 0
+    let waiting: Vec<Work> = []
+    let i: u64 = 0
+    let over = false
+    while !over {
+        if i < o.max {
+            let pool = Metal.pool()
+            let w = g.work()
+            let _ = Metal.keep(w.cb)
+            w.dense(m.to0, pair, mu, 1, HEAD)
+            w.dense(m.to1, rh, mu.plus(1024), 1, HEAD)
+            w.dense(m.cond, keep.plus(i * 256), c4, 4, 64)
+            w.all(p.copy, [noise.plus(i * 256), xx], 256)
+            w.dense(m.stop0, pair, s0, 1, HEAD)
+            w.fence()
+            for s in 0..f.dt.len() {
+                w.dense(m.x_in, xx, x4, 4, 64)
+                w.fence()
+                w.all(p.seat, [mu, f.t.plus(s * 1024), c4, x4, seat], 22 * 1024)
+                w.fence()
+                w.stack(m, m.brush, tb, seat, 22, 11, 0, 0)
+                w.norm(seat, m.brush.last, tb.a, 22, 1024)
+                w.fence()
+                w.dense(m.x_out, tb.a.plus(7 * 1024), ff, 4, 1024)
+                w.dense(m.x_out, tb.a.plus(18 * 1024), ff.plus(256), 4, 1024)
+                w.fence()
+                w.run(p.guide, [ff, xx, xx], [o.cfg.to_bits().to_i32(), f.dt[s].to_bits().to_i32()], 1, 1, 32)
+                w.fence()
+            }
+            w.all(p.copy, [xx, keep.plus((i + 1) * 256)], 256)
+            w.dense(m.ear_in, xx, x4, 4, 64)
+            w.all(p.silu, [s0, s0], HEAD)
+            w.fence()
+            w.dense(m.stop1, s0, said.plus(i * 2), 1, HEAD)
+            w.all(p.five, [m.marker, x4, ear], 5 * 1024)
+            w.fence()
+            w.stack(m, m.ear, tb, ear, 5, 5, 0, 0)
+            w.norm(ear, m.ear.last, tb.a, 1, 1024)
+            w.fence()
+            w.dense(m.ear_out, tb.a, pair.plus(HEAD), 1, 1024)
+            w.fence()
+            w.all(p.copy, [pair.plus(HEAD), lm], HEAD)
+            w.fence()
+            w.stack(m, m.main, tm, lm, 1, 0, n + i, room)
+            w.norm(lm, m.main.last, tm.a, 1, HEAD)
+            w.fence()
+            w.dense(m.fsq0, tm.a, mid, 1, HEAD)
+            w.fence()
+            w.all(p.fsq, [mid, mid], 512)
+            w.fence()
+            w.dense(m.fsq1, mid, pair, 1, 512)
+            w.fence()
+            w.dense(m.fuse, pair, rs, 1, HEAD * 2)
+            w.fence()
+            w.stack(m, m.rest, tr, rs, 1, 0, n + i, room)
+            w.norm(rs, m.rest.last, rh, 1, HEAD)
+            w.send()
+            waiting.push(w)
+            i += 1
+            Metal.drain(pool)
+        }
+        if waiting.len() - made > 1 || i >= o.max {
+            let w = waiting[made]
+            w.wait()
+            Metal.free(w.cb)
+            let two = g.get(said.plus(made * 2), 2)
+            made += 1
+            let _ = watch.made.fetch_add(1, .AcqRel)
+            if watch.stopped(mine) || (made > 3 && two[1] > two[0]) || made >= o.max { over = true }
+        }
+    }
+    for j in made..waiting.len() { waiting[j].wait(); Metal.free(waiting[j].cb) }
+    let ctx = std.num.min(nb, 3)
+    let z: Vec<f32> = []
+    more(mut z, o.voice_end[(nb - ctx) * 256..nb * 256])
+    z.append_move(g.get(keep.plus(256), made * 256))
+    for q in [h, out, mid, fq, cat, r0, pair, rh, noise, keep, said, mu, c4, x4, xx, seat, ff, ear, lm, rs, s0] { Metal.free(q.b) }
+    tm.free()
+    tr.free()
+    tb.free()
+    Sketch { z, skip: ctx * 4, pieces: made, first, loop_: (std.sys.Clock.now() - clock2).to_f64() / 1.0e9 }
+}

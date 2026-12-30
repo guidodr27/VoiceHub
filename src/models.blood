@@ -1,0 +1,219 @@
+namespace voce
+
+/// One file of a model, on its makers' page, with its fingerprint.
+struct Item { url: str, size: u64, sha: str, to: str }
+
+/// A model one can have. `job` is what it is for: 0 reading, 1 dictation, 2 tidying.
+struct Kit { id: str, job: u64, name: str, sign: str, what: str, tags: str, licence: str, page: str, best: bool, items: Vec<Item>, packed: bool }
+
+/// The few worth having, best first.
+fn kits() -> Vec<Kit> needs { Metal } {
+    let hf = "https://huggingface.co"
+    let vox = "$hf/openbmb/VoxCPM2/resolve/7936080b41163874f38610f46f438e2c0757f9fd"
+    [
+        Kit { id: "orukeet", job: 1, name: "Orukeet", sign: "bolt.fill", best: true, packed: true
+            what: tr("Il più veloce: il testo compare appena lasci il tasto.", "The fastest: your words appear as soon as you let go.")
+            tags: tr("25 lingue europee", "25 European languages"), licence: "CC BY-SA 4.0", page: "$hf/oruk/orukeet"
+            items: [
+                Item { url: "$hf/oruk/orukeet/resolve/55a984d46f68323301837194ce647c702f55facc/onnx/sherpa-onnx-orukeet-v0.1.0-int8.tar.bz2", size: 486807585, sha: "f9191f30178cc9122ce2f023bf9fefafc822028307b0efa4caff645ba3fe8d0a", to: "" }
+                Item { url: "", size: 653182378, sha: "7b55f2a504a20a8e462899f5befd45f4a1784948d76ed0127902d9cf39405487", to: "orecchio/encoder.int8.onnx" }
+                Item { url: "", size: 11845332, sha: "c185c2afb4c77c94bb1314807ecb3dc1623057a3dc540b83e10301af9bf4cfca", to: "orecchio/decoder.int8.onnx" }
+                Item { url: "", size: 6355335, sha: "1a7e90abf7172d926dd7e2edac2a5d5035c24dfb641a15e131d57b6a5f63cdd3", to: "orecchio/joiner.int8.onnx" }
+                Item { url: "", size: 93939, sha: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d", to: "orecchio/tokens.txt" }
+            ] }
+        Kit { id: "whisper", job: 1, name: "Whisper Large v3 Turbo", sign: "globe", best: false, packed: false
+            what: tr("Capisce quasi ogni lingua del mondo.", "Understands almost every language in the world.")
+            tags: tr("99 lingue", "99 languages"), licence: "MIT", page: "$hf/ggerganov/whisper.cpp"
+            items: [Item { url: "$hf/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", size: 574041195, sha: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", to: "whisper/modello.bin" }] }
+        Kit { id: "qwen", job: 2, name: "Qwen3.5 2B", sign: "wand.and.stars", best: true, packed: false
+            what: tr("Toglie «ehm», ripetizioni e ripensamenti da quello che detti.", "Takes the ums, repeats and second thoughts out of what you say.")
+            tags: tr("Pulizia del testo", "Text cleanup"), licence: "Apache 2.0", page: "$hf/bartowski/Qwen_Qwen3.5-2B-GGUF"
+            items: [Item { url: "$hf/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf", size: 1396198496, sha: "57a1085840f497d764a7fc5d346922dbde961efb54cc792ea81d694fd846a1d8", to: "pulizia/modello.gguf" }] }
+        Kit { id: "voxcpm2", job: 0, name: "VoxCPM2", sign: "person.wave.2.fill", best: true, packed: false
+            what: tr("Le voci più naturali. Clona una voce da pochi secondi.", "The most natural voices. Clones a voice from a few seconds.")
+            tags: tr("30 lingue, anche italiano", "30 languages"), licence: "Apache 2.0", page: "$hf/openbmb/VoxCPM2"
+            items: [
+                Item { url: "$vox/tokenizer.json", size: 3676772, sha: "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20", to: "modello/tokenizer.json" }
+                Item { url: "$vox/audiovae.pth", size: 376951122, sha: "94b5d51e107e0507d4acc976cfdadb64edd6fd06d1f751dadbf2fd1594274bf1", to: "modello/audiovae.pth" }
+                Item { url: "$vox/model.safetensors", size: 4580080592, sha: "f7f964cfa9da23653baec6e6f7750719977ad944ed9f95fe52fe3a620506891d", to: "modello/model.safetensors" }
+            ] }
+        Kit { id: "kokoro", job: 0, name: "Kokoro", sign: "hare.fill", best: false, packed: false
+            what: tr("Leggerissimo e quasi istantaneo, con nove voci pronte.", "Very light and almost instant, with nine ready voices.")
+            tags: tr("Solo inglese", "English only"), licence: "Apache 2.0", page: "$hf/mlx-community/Kokoro-82M-bf16"
+            items: [Item { url: "$hf/mlx-community/Kokoro-82M-bf16/resolve/main/kokoro-v1_0.safetensors", size: 327115152, sha: "4e9ecdf03b8b6cf906070390237feda473dc13327cb8d56a43deaa374c02acd8", to: "kokoro/modello.safetensors" }] }
+    ]
+}
+
+/// What has to come over the network.
+fn Kit.load(k: Kit) -> u64 { let s: u64 = 0; for i in k.items { if !i.url.is_empty() { s += i.size } }; s }
+
+/// Length of a file, 0 when there is none.
+fn size_of(path: str) -> u64 needs { Metal } {
+    let o = Metal.m2(Metal.m0(cls(c"NSFileManager"), sel(c"defaultManager")), sel(c"attributesOfItemAtPath:error:"), Metal.m0(tx(path), sel(c"stringByResolvingSymlinksInPath")), 0)
+    if o == 0 { 0 } else { Metal.m0(o, sel(c"fileSize")) }
+}
+
+fn Kit.here(k: Kit, home: str) -> bool needs { Metal } { for i in k.items { if !i.to.is_empty() && size_of("$home/${i.to}") != i.size { return false } }; true }
+
+/// What the window and the porter tell each other. `turn` grows whenever a model comes or goes.
+struct Depot { have: Vec<bool>, now: str, got: u64, note: str, bad: Vec<str>, ask: Vec<str>, turn: u64 }
+
+fn Depot.new(home: str) -> Depot needs { Metal } { let h: Vec<bool> = []; let b: Vec<str> = []; for k in kits() { h.push(k.here(home)); b.push("") }; Depot { have: h, now: "", got: 0, note: "", bad: b, ask: [], turn: 1 } }
+
+/// Runs a small script of the system's own tools. Its words are `$1`, `$2`...
+fn shell(script: str, words: Vec<str>) -> bool needs { std.sys.Process } {
+    let a: Vec<str> = ["-c", script.clone(), "sh"]
+    a.append_cloned(words)
+    try { std.sys.Process.run_status(std.sys.Command { args: a, ..std.sys.command("/bin/sh") })?.status == (.Code { code: 0 }) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Goes on from where it was, and gives up when asked to or when the app is gone.
+const FETCH: str = "/usr/bin/curl -sS -L --fail -C - --retry 30 --retry-all-errors --retry-delay 2 --connect-timeout 20 --speed-limit 1000 --speed-time 30 -A VoiceHub -o \"$2\" \"$1\" & p=$!; while kill -0 $$p 2>/dev/null; do if [ -e \"$3\" ] || ! kill -0 $$PPID 2>/dev/null; then kill $$p; exit 9; fi; sleep 0.3; done; wait $$p"
+
+fn same(path: str, sha: str) -> bool needs { std.sys.Process } { shell("[ \"$(/usr/bin/shasum -a 256 \"$1\" | cut -c1-64)\" = \"$2\" ]", [path.clone(), sha.clone()]) }
+
+/// Brings one model home. Gives back what went wrong, "" when all is well.
+fn fetch(home: str, k: Kit, depot: std.sync.Mutex<Depot>) -> str needs { Metal, std.sys.Fs, std.sys.Process } {
+    let box = "$home/scaricati"
+    let halt = "$box/ferma"
+    try { std.sys.Fs.make_dir_all(box)? } catch { std.sys.IoError { .. } => { return tr("Non riesco a scrivere sul disco.", "Cannot write to the disk.") } }
+    let _ = std.sys.Fs.remove(halt) ?? ()
+    let need = k.load() + if k.packed { 700000000 } else { 0 }
+    let o = Metal.m2(Metal.m0(cls(c"NSFileManager"), sel(c"defaultManager")), sel(c"attributesOfFileSystemForPath:error:"), tx(home), 0)
+    let free = if o == 0 { NEVER } else { Metal.m0(Metal.m1(o, sel(c"objectForKey:"), tx("NSFileSystemFreeSize")), sel(c"unsignedLongLongValue")) }
+    if free < need + 500000000 { return tr("Serve più spazio sul disco: ${weight_of(need)} liberi.", "More disk space is needed: ${weight_of(need)} free.") }
+    // tests bring the files from this very Mac; the fingerprints are checked all the same
+    let mirror = from_c(Metal.getenv(c"VOICEHUB_SPECCHIO"))
+    for i in k.items {
+        if i.url.is_empty() || (!i.to.is_empty() && size_of("$home/${i.to}") == i.size) { continue }
+        let name = i.url.split("/")[i.url.split("/").len() - 1].clone()
+        let part = "$box/${k.id}-$name"
+        if size_of(part) != i.size {
+            if size_of(part) > i.size { let _ = std.sys.Fs.remove(part) ?? () }
+            if !shell(FETCH, [if mirror.is_empty() { i.url.clone() } else { "$mirror/$name" }, part.clone(), halt.clone()]) {
+                if std.sys.Fs.exists(halt) ?? false { return tr("In pausa: quando riprendi riparte da qui.", "Paused: it will go on from here.") }
+                return tr("La connessione si è interrotta. Riprova: riparte da qui.", "The connection was lost. Try again: it will go on from here.")
+            }
+        }
+        depot.with { mut d => d.note = tr("Controllo il file…", "Checking the file…") }
+        if !same(part, i.sha) { let _ = std.sys.Fs.remove(part) ?? (); return tr("Il file è arrivato rovinato e l'ho scartato. Riprova.", "The file arrived damaged and was thrown away. Try again.") }
+        if k.packed {
+            depot.with { mut d => d.note = tr("Apro il pacchetto…", "Unpacking…") }
+            let into = "$box/${k.id}"
+            if !shell("rm -rf \"$2\"; mkdir -p \"$2\" && /usr/bin/tar -xjf \"$1\" -C \"$2\" --strip-components 1", [part.clone(), into.clone()]) { return tr("Non riesco ad aprire il pacchetto.", "Cannot unpack the file.") }
+            for j in k.items {
+                if j.to.is_empty() { continue }
+                let file = j.to.split("/")[1].clone()
+                if !same("$into/$file", j.sha) { return tr("Il pacchetto non è quello giusto.", "The package is not the right one.") }
+                if !keep_file("$into/$file", "$home/${j.to}") { return tr("Non riesco a scrivere sul disco.", "Cannot write to the disk.") }
+            }
+            // the makers' licence and notices stay beside the model
+            let _ = shell("cp \"$1\"/LICENSE* \"$1\"/NOTICE* \"$2\"/ 2>/dev/null; rm -rf \"$1\" \"$3\"", [into, "$home/orecchio", part])
+        } else if !keep_file(part, "$home/${i.to}") { return tr("Non riesco a scrivere sul disco.", "Cannot write to the disk.") }
+        depot.with { mut d => { d.got += i.size; d.note = "" } }
+    }
+    ""
+}
+
+fn keep_file(from: str, to: str) -> bool needs { std.sys.Process } { shell("mkdir -p \"$(dirname \"$2\")\" && mv -f \"$1\" \"$2\"", [from.clone(), to.clone()]) }
+
+fn from_c(p: u64) -> str needs { Metal } { if p == 0 { "" } else { from_ns(Metal.m1(cls(c"NSString"), sel(c"stringWithUTF8String:"), p)) } }
+
+/// The thread that brings models and takes them away, one at a time.
+fn porter(home: str, depot: std.sync.Mutex<Depot>) needs { Metal, std.sys.Fs, std.sys.Process } {
+    let all = kits()
+    while true {
+        let ask = ""
+        depot.with { mut d => { if !d.ask.is_empty() { ask = d.ask[0].clone(); d.ask = d.ask.slice(1, d.ask.len()); d.now = ask.clone(); d.got = 0; d.note = "" } } }
+        if ask.is_empty() { Metal.nap(150000); continue }
+        let pool = Metal.pool()
+        for i in 0..all.len() {
+            let k = all[i]
+            if ask == k.id {
+                depot.with { mut d => d.bad[i] = "" }
+                let bad = fetch(home, k, depot)
+                let have = k.here(home)
+                depot.with { mut d => { d.have[i] = have; d.now = ""; d.note = ""; d.bad[i] = bad.clone(); d.turn += 1 } }
+            }
+            if ask == "togli ${k.id}" {
+                for j in k.items { if !j.to.is_empty() { let _ = std.sys.Fs.remove("$home/${j.to}") ?? () } }
+                if k.id == "voxcpm2" { let _ = std.sys.Fs.remove("$home/modello/leggero.bin") ?? () }
+                let have = k.here(home)
+                depot.with { mut d => { d.have[i] = have; d.now = ""; d.turn += 1 } }
+            }
+        }
+        Metal.drain(pool)
+    }
+}
+
+/// How a model stands: "si", "no", "arriva" or "attende", with its words and how much of it has come.
+struct Tile { state: str, words: str, part: f32 }
+
+/// The page where one chooses models. `stale` asks to look again at once.
+struct Store { all: Vec<Kit>, tiles: Vec<Tile>, stale: bool }
+
+fn Store.new() -> Store needs { Metal } { let s = Store { all: kits(), tiles: [], stale: true }; for k in s.all { s.tiles.push(Tile { state: "no", words: k.tags.clone(), part: 0.0 }) }; s }
+
+fn Store.draw(s: Store, mut v: ui.View<Msg>, wide: f32) needs { Metal } {
+    let names = [tr("PER LEGGERE UN TESTO", "FOR READING ALOUD"), tr("PER DETTARE", "FOR DICTATION"), tr("PER RIPULIRE QUELLO CHE DETTI", "FOR TIDYING UP WHAT YOU SAY")]
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        for g in 0..3u64 {
+            v.col_ix(g, ui.Box { h: .Hug }) { mut v =>
+                title(mut v, "t", names[g])
+                gap(mut v, "g", 10.0)
+                for i in 0..s.all.len() { if s.all[i].job == g { s.tile(mut v, i, wide - 12.0) } }
+                gap(mut v, "e", 14.0)
+            }
+        }
+        press(mut v, "credits", tr("Licenze e ringraziamenti", "Licences and credits"), .Bare, true, Msg.Credits)
+        gap(mut v, "end", 24.0)
+    }
+}
+
+fn Store.tile(s: Store, mut v: ui.View<Msg>, i: u64, wide: f32) needs { Metal } {
+    let k = s.all[i]
+    let t = s.tiles[i]
+    let st = v.style(ui.Style { bg: .Some(ink(RAISE)), pad: ui.Insets.xy(16.0, 14.0) })
+    v.col_ix(i, ui.Box { w: px(wide), h: px(106.0) }) { mut v =>
+        v.row("card", ui.Box { h: px(96.0), gap: 16.0, align: .Center, style: st }) { mut v =>
+            let sq = v.style(ui.Style { bg: .Some(ink(if t.state == "si" { GREEN } else { LIFT })), pad: ui.Insets.all(11.0) })
+            v.col("sign", ui.Box { w: px(42.0), h: px(42.0), style: sq }) { mut v => glyph(mut v, "i", k.sign, 18.0, if t.state == "si" { NIGHT } else { GREEN }) }
+            v.col("t", ui.Box { gap: 6.0 }) { mut v =>
+                v.row("n", ui.Box { gap: 10.0 }) { mut v => say(mut v, "a", k.name, 14.0, STONE); if k.best { say(mut v, "b", tr("consigliato", "recommended"), 12.0, GREEN) } }
+                say(mut v, "what", fit(k.what, 12.5, wide - 304.0), 12.5, GREY)
+                if t.state == "arriva" { progress(mut v, "bar", t.part, wide - 310.0, tr("Scaricamento di ${k.name}", "Downloading ${k.name}")) }
+                say(mut v, "note", fit(t.words, 11.5, wide - 304.0), 11.5, if t.state == "arriva" { STONE } else { DIM })
+            }
+            press(mut v, "page", tr("Scheda", "Page"), .Bare, true, Msg.About { id: k.id.clone() })
+            v.describe_label(tr("Apri la pagina di ${k.name}", "Open the page of ${k.name}"))
+            press(mut v, "go", if t.state == "si" { tr("Rimuovi…", "Remove…") } else if t.state == "no" { tr("Scarica", "Download") } else if t.state == "arriva" { tr("Pausa", "Pause") } else { tr("Annulla", "Cancel") }, if t.state == "no" { .Main } else { .Plain }, true, Msg.Bring { id: k.id.clone() })
+        }
+    }
+}
+
+/// Keeps the page as the porter left things.
+fn Store.refresh(mut s: Store, home: str, depot: std.sync.Mutex<Depot>) needs { Metal } {
+    let now = ""
+    let got: u64 = 0
+    let note = ""
+    let bad: Vec<str> = []
+    let have: Vec<bool> = []
+    let ask: Vec<str> = []
+    depot.with { mut d => { now = d.now.clone(); got = d.got; note = d.note.clone(); bad.append_cloned(d.bad); have.append_copy(d.have); ask.append_cloned(d.ask) } }
+    s.stale = false
+    for i in 0..s.all.len() {
+        let id = s.all[i].id.clone()
+        let total = s.all[i].load()
+        let t = Tile { state: if have[i] { "si" } else { "no" }, words: "${s.all[i].tags} · ${weight_of(total)} · ${s.all[i].licence}", part: 0.0 }
+        if now == id {
+            t.state = "arriva"
+            let here = got
+            for it in s.all[i].items { if !it.url.is_empty() { let n = it.url.split("/"); here += size_of("$home/scaricati/$id-${n[n.len() - 1]}") } }
+            here = std.num.min(here, total)
+            t.part = here.to_f32() / total.to_f32()
+            t.words = if note.is_empty() { tr("${weight_of(here)} di ${weight_of(total)} · ${(t.part * 100.0).to_u64()}%", "${weight_of(here)} of ${weight_of(total)} · ${(t.part * 100.0).to_u64()}%") } else { note.clone() }
+        } else if !bad[i].is_empty() { t.words = bad[i].clone() }
+        for q in ask { if q == id { t.state = "attende"; t.words = tr("In attesa: ne scarico uno alla volta.", "Waiting: one download at a time.") } }
+        s.tiles[i] = t
+    }
+}

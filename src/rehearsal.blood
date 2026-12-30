@@ -1,0 +1,155 @@
+namespace voce
+
+/// The app's own rehearsal: does by itself what a person would, taking pictures on the way. Off unless VOICEHUB_PROVA names a folder.
+struct Drill { on: bool, step: u64, stage: u64, first_day: bool, calm: u64 }
+
+/// What the rehearsal wants now: things to do, and a picture to take before them.
+struct Cue { asks: Vec<Msg>, photo: str }
+
+fn Drill.new(x: Shared) -> Drill needs { std.sys.Fs } { Drill { on: !x.probe.is_empty() && !(std.sys.Fs.exists("${x.probe}/mano") ?? false), step: 0, stage: 0, first_day: std.sys.Fs.exists("${x.probe}/primo") ?? false, calm: 0 } }
+
+/// The next cue. It counts the clock's own beats, five a second when nothing moves.
+fn Drill.step(mut d: Drill, w: Win, x: Shared) -> Cue needs { Metal, std.sys.Fs } {
+    let c = Cue { asks: [], photo: "" }
+    if !w.dressed || w.beat == d.calm { return c }
+    d.calm = w.beat
+    if d.first_day { d.beginner(w, x, mut c) } else { d.usual(w, x, mut c) }
+    c
+}
+
+fn Cue.shot(mut c: Cue, x: Shared, name: str) { c.photo = "${x.probe}/$name.png" }
+
+/// A real press of the mouse, from the top left of the window, through the system.
+fn Win.tap(w: Win, x: f32, y: f32) needs { Metal } {
+    let high = Metal.frame(Metal.m0(w.win, sel(c"contentView")), sel(c"bounds")).h
+    let app = Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication"))
+    let number = Metal.m0(w.win, sel(c"windowNumber")).to_i64()
+    for kind in [1u64, 2u64] {
+        let e = Metal.finger(cls(c"NSEvent"), sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"), kind, Pair { x: x.to_f64(), y: high - y.to_f64() }, 0, Metal.seconds(Metal.m0(cls(c"NSProcessInfo"), sel(c"processInfo")), sel(c"systemUptime")), number, 0, 0, 1, if kind == 1 { 1.0 } else { 0.0 })
+        let _ = Metal.m2(app, sel(c"postEvent:atStart:"), e, 0)
+    }
+}
+
+/// A real key, through the system. `flags` is 1048576 for Command.
+fn Win.type_(w: Win, text: str, code: u16, flags: u64) needs { Metal } {
+    let app = Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication"))
+    let number = Metal.m0(w.win, sel(c"windowNumber")).to_i64()
+    for kind in [10u64, 11u64] {
+        let e = Metal.stroke(cls(c"NSEvent"), sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"), kind, Pair { x: 0.0, y: 0.0 }, flags, Metal.seconds(Metal.m0(cls(c"NSProcessInfo"), sel(c"processInfo")), sel(c"systemUptime")), number, 0, tx(text), tx(text), 0, code)
+        let _ = Metal.m2(app, sel(c"postEvent:atStart:"), e, 0)
+    }
+}
+
+/// The hands: mouse and keys go through the system, as a person's would. True when done.
+fn Drill.hands(mut d: Drill, w: Win) -> bool needs { Metal } {
+    let s = d.stage
+    let r = Metal.frame(Metal.m0(w.win, sel(c"contentView")), sel(c"bounds"))
+    let tools = TOP + sheet_tall(r.h.to_f32()) + 30.0
+    if s == 0 { w.tap(EDGE + 200.0, TOP + 60.0) }
+    if s == 2 { w.type_("k", 40, 0) }
+    if s == 4 { line("types in the sheet: ${w.sheet.words().contains("k") && w.sheet.words() != w.draft}"); w.type_("z", 6, 1048576) }
+    if s == 6 { line("undoes in the sheet: ${w.sheet.words() == w.draft}"); w.tap(EDGE + 60.0, tools) }
+    if s == 8 { line("list opened with the mouse: ${w.open == L_VOICE}"); w.tap(EDGE + 60.0, tools + 18.0 + 4.0 + 45.0) }
+    if s == 10 { line("choice made with the mouse: ${w.sel[L_VOICE] == 1 && w.open == 0}"); w.tap(EDGE + 60.0, tools) }
+    if s == 12 { w.tap(r.w.to_f32() - 200.0, r.h.to_f32() - 40.0) }
+    if s == 14 { line("list closed by pressing beside it: ${w.open == 0}"); w.type_("2", 19, 1048576) }
+    if s == 16 { line("Command + 2 opens Voices: ${w.page == VOICES}"); w.tap(EDGE + 60.0, TOP + 44.0 + 14.0 + 68.0 + 17.0) }
+    if s == 18 { w.type_("a", 0, 0) }
+    if s == 20 { line("types the name: ${w.booth.name.value == "a"} (${w.booth.name.value})"); w.type_("\u{7f}", 51, 0) }
+    if s == 22 { line("deletes: ${w.booth.name.value.is_empty()}"); w.tap(EDGE + 260.0, TOP + 44.0 + 14.0 + 68.0 + 30.0) }
+    // the first click on a window that is not in front only brings it there: then the words cannot be tried
+    let front = Metal.m0(w.win, sel(c"isKeyWindow")) & 255 != 0
+    if s == 24 && front { w.type_("b", 11, 0) }
+    if s == 26 { line(if front { "types the words: ${w.booth.words.words() == "b"}" } else { "words not tried: the window is not in front" }); w.booth.words.write(""); w.type_("1", 18, 1048576) }
+    if s == 28 { line("Command + 1 opens Read: ${w.page == READING}"); w.type_("\r", 36, 1048576) }
+    d.stage += 1
+    s > 29
+}
+
+fn Drill.usual(mut d: Drill, w: Win, x: Shared, mut c: Cue) needs { Metal } {
+    let k = d.step
+    if k == 0 && d.stage < 30 { if w.ready && w.page_.ready && !w.names.is_empty() || d.stage > 0 { let _ = d.hands(w) }; return }
+    if k == 0 && w.busy { return }
+    let ready = w.ready && w.page_.ready && !w.names.is_empty()
+    // reading
+    if k == 0 { if !ready { return }; c.asks.push(.Menu { id: L_VOICE }) }
+    if k == 2 { c.shot(x, "lista"); c.asks.push(.Pick { id: L_VOICE, at: 0 }); c.asks.push(.Go) }
+    if k == 4 && !w.busy { return }
+    if k == 16 { c.shot(x, "durante") }
+    if k == 18 && w.busy { return }
+    if k == 20 { line("recordings ${w.rows.len()} (the first with Command + Return): ${w.note}"); if !w.rows.is_empty() { c.asks.push(.Play { path: "", id: w.rows[0].id.clone() }) } }
+    if k == 50 { c.shot(x, "dopo"); c.asks.push(.Go) }
+    // the second time it changes its mind
+    if k == 60 { c.asks.push(.Stop) }
+    if k == 62 && w.busy { return }
+    if k == 64 { line("stopped: recordings ${w.rows.len()}"); c.asks.push(.Page { at: VOICES }) }
+    // a voice copied from a file
+    if k == 66 { c.asks.push(.File) }
+    if k == 68 && w.booth.reading { return }
+    if k == 70 { line("sample: ${w.booth.said}"); c.asks.push(.May); c.asks.push(.Typed { id: F_NAME, change: ui.FieldChange { operation: .Commit, selection: w.booth.name.selection, text: "My voice" } }) }
+    if k == 72 { c.shot(x, "clona"); c.asks.push(.Proof) }
+    if k == 74 && !w.busy && w.booth.echo_.is_empty() { return }
+    if k == 76 && w.busy { return }
+    if k == 78 { c.shot(x, "clonata"); c.asks.push(.Keep) }
+    // one created
+    if k == 80 { line("voices after the copy ${w.booth.kept.len()}: ${w.booth.said}"); c.asks.push(.Tab { at: 1 }); c.asks.push(.Menu { id: MAKING + 3 }) }
+    if k == 82 { c.shot(x, "stile"); c.asks.push(.Pick { id: MAKING, at: 2 }); c.asks.push(.Pick { id: MAKING + 1, at: 5 }); c.asks.push(.Typed { id: F_HOW, change: ui.FieldChange { operation: .Commit, selection: w.booth.how.selection, text: tr("roca, da nonno che racconta fiabe", "raspy, a grandfather telling fairy tales") } }); c.asks.push(.Make) }
+    if k == 84 && w.booth.trials.len() < 3 { return }
+    if k == 86 { c.asks.push(.Best { at: 1 }) }
+    if k == 88 { c.shot(x, "creata"); c.asks.push(.Save) }
+    if k == 90 { line("voices after the creation ${w.booth.kept.len()}: ${w.booth.said}"); c.asks.push(.Bin { name: "My voice" }) }
+    if k == 92 { c.shot(x, "domanda"); c.asks.push(.Yes) }
+    if k == 94 { line("voices after the removal ${w.booth.kept.len()}: ${w.booth.said}"); c.shot(x, "voci"); c.asks.push(.Page { at: MODELS }) }
+    if k == 98 { c.shot(x, "modelli"); c.asks.push(.Page { at: DICTATING }) }
+    // dictation: the button, a file, a copy
+    if k == 100 { c.shot(x, "detta"); c.asks.push(.Talk) }
+    if k == 130 { c.shot(x, "ascolto"); photo(w.sign.panel, "${x.probe}/segno.png"); c.asks.push(.Talk) }
+    if k == 142 { c.shot(x, "dettato"); c.asks.push(.Sound) }
+    if k == 150 { c.shot(x, "file"); line("dictated ${w.page_.said.len()}: ${w.page_.note}"); if !w.page_.said.is_empty() { c.asks.push(.Copy { text: w.page_.said[0].text.clone() }) } }
+    // closed, it stays in the menu bar; from there it comes back
+    if k == 152 { let _ = Metal.m1(w.win, sel(c"performClose:"), 0) }
+    if k == 156 { line("window closed ${w.closed}, hidden ${Metal.m0(w.win, sel(c"isVisible")) & 255 == 0}"); let _ = Metal.m1(w.clicks, sel(c"addObject:"), w.back) }
+    if k == 160 { line("window opened again ${!w.closed}, visible ${Metal.m0(w.win, sel(c"isVisible")) & 255 != 0}"); c.asks.push(.Page { at: READING }); c.asks.push(.Go) }
+    // and leaves in the middle of the work
+    if k == 170 { let _ = Metal.m1(Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication")), sel(c"terminate:"), 0) }
+    d.step += 1
+}
+
+/// A first day: nothing is there, models are brought, one is paused and taken up again, then used.
+fn Drill.beginner(mut d: Drill, w: Win, x: Shared, mut c: Cue) needs { Metal } {
+    let k = d.step
+    let now = ""
+    let bad = ""
+    let left: u64 = 0
+    x.depot.with { mut q => { now = q.now.clone(); bad = std.text.join(q.bad, "|"); left = q.ask.len() } }
+    if k == 4 { line("page open ${w.page}"); c.shot(x, "vuota"); for m in w.store.all { c.asks.push(.Bring { id: m.id.clone() }) } }
+    if k == 8 { c.shot(x, "arriva"); c.asks.push(.Bring { id: "orukeet" }) }
+    if k == 9 { if now == "orukeet" { return }; line("paused: $bad") }
+    if k == 14 { c.asks.push(.Bring { id: "orukeet" }) }
+    if k == 20 { if !now.is_empty() || left > 0 { return }; line("warnings: $bad"); c.shot(x, "arrivati") }
+    if k == 24 { line("voices ${w.names.len()}"); c.asks.push(.Page { at: READING }); c.asks.push(.Go) }
+    if k == 30 { if w.busy { return }; c.shot(x, "letto"); c.asks.push(.Page { at: DICTATING }); c.asks.push(.Sound) }
+    if k == 50 { c.shot(x, "scritto"); let _ = Metal.m1(Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication")), sel(c"terminate:"), 0) }
+    d.step += 1
+}
+
+/// A picture of something of the system's, drawn by itself.
+fn photo(what: u64, path: str) needs { Metal } {
+    let v = if Metal.m1(what, sel(c"respondsToSelector:"), sel(c"contentView")) & 255 != 0 { Metal.m0(what, sel(c"contentView")) } else { what }
+    let r = Metal.frame(v, sel(c"bounds"))
+    let rep = Metal.framed(v, sel(c"bitmapImageRepForCachingDisplayInRect:"), r)
+    let _ = Metal.draw_into(v, sel(c"cacheDisplayInRect:toBitmapImageRep:"), r, rep)
+    let png = Metal.m2(rep, sel(c"representationUsingType:properties:"), 4, Metal.m0(cls(c"NSDictionary"), sel(c"dictionary")))
+    let _ = Metal.m2(png, sel(c"writeToFile:atomically:"), tx(path), 1)
+}
+
+/// The sheets are not in the picture of the window: they go beside it, with their place, for the script that puts them together.
+fn Win.beside(w: Win, path: str) needs { Metal, std.sys.Fs } {
+    for p in [w.sheet, w.booth.words] {
+        if p.box == 0 || Metal.m0(p.box, sel(c"isHidden")) & 255 != 0 { continue }
+        let r = Metal.frame(p.box, sel(c"frame"))
+        let high = Metal.frame(Metal.m0(w.win, sel(c"contentView")), sel(c"bounds")).h
+        photo(p.box, "$path.foglio")
+        let _ = std.sys.Fs.write("$path.posto", std.bytes.of_str("${r.x.to_u64()} ${(high - r.y - r.h).to_u64()}")) ?? ()
+    }
+}

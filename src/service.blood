@@ -1,0 +1,111 @@
+namespace voce
+
+/// Reads exactly `n` bytes; None when the other side has gone.
+fn take(n: u64) -> Option<Vec<u8>> needs { Metal } {
+    let all = Vec.with_capacity<u8>(n)
+    while all.len() < n {
+        let want = std.num.min(n - all.len(), 65536)
+        let part = Vec.filled<u8>(want, 0)
+        let got = Metal.take(0, mut part, want)
+        if got <= 0 { return .None }
+        part.truncate(got.to_u64())
+        all.append_copy(part)
+    }
+    .Some(all)
+}
+
+/// One message: its length in four bytes, then its text.
+fn answer(body: str) needs { Metal } {
+    let b: Vec<u8> = []
+    b.push_u32_be(body.len().to_u32())
+    for c in std.bytes.of_str(body) { b.push(c) }
+    let at: u64 = 0
+    while at < b.len() {
+        let n = Metal.say(1, b[at..b.len()], b.len() - at)
+        if n <= 0 { Metal.quit(1) }
+        at += n.to_u64()
+    }
+}
+
+fn refuse(stage: str, why: str) needs { Metal } { answer("{\"op\":\"error\",\"stage\":\"$stage\",\"message\":\"$why\"}") }
+
+fn text_of(q: std.json.Value, name: str) -> str { if q.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn number_of(q: std.json.Value, name: str, other: f64) -> f64 { if q.get_view(name) is .Some(v) { v.as_f64() ?? other } else { other } }
+
+/// The directions for the voice and the words to say: a leading "(…)" is a direction, as in the original.
+struct Asked { how: str, words: str }
+
+fn asked(q: std.json.Value, alone: bool) -> Asked {
+    let words = text_of(q, "text")
+    let parts: Vec<str> = []
+    if alone { parts.push(text_of(q, "description")) }
+    parts.push(text_of(q, "instruct"))
+    let bare = words.trim()
+    if bare.starts_with("(") {
+        let end = bare.find(")") ?? 0
+        let inner = if end > 0 { bare[1..end].clone() } else { "(" }
+        if !inner.contains("(") { parts.push(inner); words = bare[end + 1..bare.len()].trim().clone() }
+    }
+    let how = ""
+    for p in parts { if !p.trim().is_empty() { if !how.is_empty() { how.push(", ") }; how.push(p.trim()) } }
+    Asked { how: tidy(how.replace("(", " ").replace(")", " ")).trim().clone(), words }
+}
+
+/// One request of VoiceStudio, which already prepared the voice and cuts the edges itself.
+fn Desk.work(mut d: Desk, q: std.json.Value, w: Watch) -> Vec<f32> needs { Metal, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let path = text_of(q, "ref_audio")
+    let ask = asked(q, path.is_empty())
+    let script = if ask.how.is_empty() { text_of(q, "ref_text").trim().clone() } else { "" }
+    let steps = std.num.clamp(number_of(q, "num_step", 10.0), 1.0, 64.0).to_u64()
+    d.set(steps, if path.is_empty() { [] } else { std.sys.Fs.read(path)? }, script)?
+    let words = if ask.how.is_empty() { ask.words } else { "(${ask.how})${ask.words}" }
+    // without a seed every take is different
+    let seed = number_of(q, "seed", (std.sys.Clock.now() % 1000000007).to_f64()).to_u64()
+    let t = d.e.say(d.flow, d.voice, words, seed, number_of(q, "guidance_scale", 2.0).to_f32(), [], w, NEVER)?
+    t.x.clone()
+}
+
+/// VoiceStudio's engine conversation. The model is opened at the first request and then stays, read from its file.
+fn serve(dir: str) needs { Metal, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    answer("{\"op\":\"ready\",\"engine\":\"voxcpm2\",\"sample_rate\":48000}")
+    let desk: Vec<Desk> = []
+    let watch = Watch.new()
+    while true {
+        let size: u64 = 0
+        if take(4) is .Some(h) { size = std.bytes.load_u32_be(h, 0).to_u64() } else { return }
+        if size > 67108864 { refuse("recv", "frame too large"); return }
+        let body: Vec<u8> = []
+        if take(size) is .Some(b) { body = b.clone() } else { return }
+        let q: std.json.Value = .Null
+        try { q = std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => { refuse("recv", "unreadable request"); continue } }
+        let op = text_of(q, "op")
+        if op == "shutdown" { return }
+        else if op == "ping" { answer("{\"op\":\"pong\",\"vram_mb\":0}") }
+        else if op == "synthesize" {
+            if text_of(q, "text").trim().is_empty() { refuse("synthesize", "missing or empty 'text'"); continue }
+            if desk.is_empty() {
+                answer("{\"op\":\"progress\",\"stage\":\"loading_model\",\"percent\":0}")
+                desk.push(Desk.open(dir)?)
+                answer("{\"op\":\"progress\",\"stage\":\"loading_model\",\"percent\":100}")
+            }
+            try {
+                let pool = Metal.pool()
+                let x = desk[0].work(q, watch)?
+                Metal.drain(pool)
+                let whole = text_of(q, "audio_format") == "f32le"
+                let raw: Vec<u8> = Vec.with_capacity<u8>(x.len() * 4)
+                for s in x {
+                    let v = std.num.min(std.num.max(s, -1.0), 1.0)
+                    if whole { raw.push_u32_le(v.to_bits()) } else { raw.push_u16_le((v * 32767.0).to_i32().to_i16().to_u16()) }
+                }
+                let form = if whole { "f32le" } else { "s16le" }
+                answer("{\"op\":\"audio\",\"audio_pcm_b64\":\"${std.enc.base64_str(raw, .Standard)}\",\"audio_format\":\"$form\",\"sample_rate\":48000,\"n_samples\":${x.len()}}")
+            } catch {
+                std.sys.IoError { .. } => refuse("synthesize", "cannot read the reference voice")
+                std.Malformed { .. } => refuse("synthesize", "the reference voice is not a readable WAV, or the text is too long")
+            }
+        }
+        else { refuse("dispatch", "unknown op") }
+    }
+}

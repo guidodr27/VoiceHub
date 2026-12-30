@@ -1,0 +1,291 @@
+namespace voce
+
+/// The PyTorch file of the sound coder: a zip of raw tensors and a small stack program that names them.
+struct Pth { file: File, at: Map<str, u64> }
+
+enum Pick { Other, Text { s: str }, Store { key: str }, Tuple { items: Vec<Pick> } }
+
+fn Pth.open(path: str) -> Pth needs { Metal } fails { std.Malformed } {
+    let f = File.open(path)?
+    let tail_at = f.len - std.num.min(f.len, 65600)
+    let tail = f.bytes(tail_at, f.len - tail_at)
+    let e = tail.len() - 22
+    while e > 0 && le(tail, e, 4) != 0x06054B50 { e -= 1 }
+    let dir = f.bytes(le(tail, e + 16, 4), le(tail, e + 12, 4))
+    let place: Map<str, u64> = Map.new()
+    let program: Vec<u8> = []
+    let p: u64 = 0
+    while p + 46 <= dir.len() && le(dir, p, 4) == 0x02014B50 {
+        let n = le(dir, p + 28, 2)
+        let size = le(dir, p + 24, 4)
+        let head = le(dir, p + 42, 4)
+        let name = std.text.from_utf8_slice(dir[p + 46..p + 46 + n])?
+        let local = f.bytes(head, 30)
+        let start = head + 30 + le(local, 26, 2) + le(local, 28, 2)
+        if le(dir, p + 10, 2) != 0 { stop("compressed weights are not supported") }
+        if name.ends_with("data.pkl") { program = f.bytes(start, size) } else { place.insert(name[name.find("/") ?? 0..name.len()].clone(), start) }
+        p += 46 + n + le(dir, p + 30, 2) + le(dir, p + 32, 2)
+    }
+    Pth { at: names(program, place)?, file: f }
+}
+
+/// Runs the stack program just far enough to learn which tensor lives where.
+fn names(b: [u8], place: Map<str, u64>) -> Map<str, u64> needs { Metal } fails { std.Malformed } {
+    let out: Map<str, u64> = Map.new()
+    let st: Vec<Pick> = []
+    let marks: Vec<u64> = []
+    let memo: Map<u64, Pick> = Map.new()
+    let p: u64 = 0
+    while p < b.len() {
+        let op = b[p]
+        p += 1
+        if op == '.' { break }
+        else if op == 0x80 { p += 1 }
+        else if op == '}' || op == ')' || op == 0x89 || op == 0x88 || op == 'N' || op == ']' { st.push(.Other) }
+        else if op == 'q' { let k = le(b, p, 1); p += 1; memo.insert(k, st[st.len() - 1].clone()) }
+        else if op == 'r' { let k = le(b, p, 4); p += 4; memo.insert(k, st[st.len() - 1].clone()) }
+        else if op == 'h' { let k = le(b, p, 1); p += 1; st.push(memo.lookup(k) ?? .Other) }
+        else if op == 'j' { let k = le(b, p, 4); p += 4; st.push(memo.lookup(k) ?? .Other) }
+        else if op == '(' { marks.push(st.len()) }
+        else if op == 'X' { let n = le(b, p, 4); st.push(.Text { s: std.text.from_utf8_slice(b[p + 4..p + 4 + n])? }); p += 4 + n }
+        else if op == 'K' { p += 1; st.push(.Other) }
+        else if op == 'M' { p += 2; st.push(.Other) }
+        else if op == 'J' { p += 4; st.push(.Other) }
+        else if op == 'c' { let lines: u64 = 0; while lines < 2 { if b[p] == '\n' { lines += 1 }; p += 1 }; st.push(.Other) }
+        else if op == 't' || op == 0x85 || op == 0x86 || op == 0x87 {
+            let from = if op == 't' { marks.pop() ?? 0 } else { st.len() - (op - 0x84).to_u64() }
+            let items = st.slice(from, st.len())
+            st.truncate(from)
+            st.push(.Tuple { items })
+        }
+        else if op == 'Q' {
+            let key = ""
+            if st[st.len() - 1] is .Tuple { items } { if items[2] is .Text { s } { key = s.clone() } }
+            st.truncate(st.len() - 1)
+            st.push(.Store { key })
+        }
+        else if op == 'R' {
+            // a rebuilt tensor keeps the name of its storage; anything else does not matter here
+            let made: Pick = .Other
+            if st[st.len() - 1] is .Tuple { items } { if items.len() > 0 { if items[0] is .Store { key } { made = .Store { key: key.clone() } } } }
+            st.truncate(st.len() - 2)
+            st.push(move made)
+        }
+        else if op == 's' { note(st, st.len() - 2, place, mut out); st.truncate(st.len() - 2) }
+        else if op == 'u' {
+            let from = marks.pop() ?? 0
+            let i = from
+            while i + 1 < st.len() { note(st, i, place, mut out); i += 2 }
+            st.truncate(from)
+        }
+        else if op == 'b' { st.truncate(st.len() - 1) }
+        else { stop("unknown step $op in the sound coder file") }
+    }
+    out
+}
+
+fn note(st: Vec<Pick>, i: u64, place: Map<str, u64>, mut out: Map<str, u64>) {
+    if st[i] is .Text { s } { if st[i + 1] is .Store { key } { out.insert(s.clone(), place.lookup("/data/$key") ?? 0) } }
+}
+
+fn Pth.floats(p: Pth, name: str, n: u64) -> Vec<f32> needs { Metal } {
+    let o = p.at.lookup(name) ?? 0
+    if o == 0 { stop("no weight called $name") }
+    let v = Vec.filled<f32>(n, 0.0)
+    let _ = Metal.get_floats(mut v, p.file.base + o, n * 4)
+    v
+}
+
+/// Weights kept as direction and size: rows of `rest` numbers brought to their own length.
+fn Pth.normed(p: Pth, name: str, rows: u64, rest: u64) -> Vec<f32> needs { Metal } {
+    let v = p.floats("$name.weight_v", rows * rest)
+    let g = p.floats("$name.weight_g", rows)
+    for r in 0..rows {
+        let s: f64 = 0.0
+        for i in 0..rest { let q = v[r * rest + i].to_f64(); s += q * q }
+        let k = (g[r].to_f64() / s.sqrt()).to_f32()
+        for i in 0..rest { v[r * rest + i] = v[r * rest + i] * k }
+    }
+    v
+}
+
+/// A product with a table of 32-bit weights; `lead` rows before the first are silence.
+@derive(Copy)
+struct Lin { w: At, b: At, k: u64, n: u64, step: u64, lead: u64 }
+
+@derive(Copy)
+struct Unit { a0: At, w: At, b: At, a1: At, mix: Lin, far: u64, ch: u64 }
+
+struct Stage { scale: At, shift: At, alpha: At, turn: Lin, units: Vec<Unit>, ch: u64, rate: u64 }
+
+/// The sound coder: `dec` turns the model's sketch into 48 kHz sound, `enc` turns 16 kHz sound into a sketch.
+struct Coder { g: Gpu, first_w: At, first_b: At, widen: Lin, dec: Vec<Stage>, last_a: At, last: Lin, start: Lin, enc: Vec<Stage>, mu: Lin }
+
+fn Gpu.load(g: Gpu, x: [f32]) -> At needs { Metal } { let a = g.buffer(x.len()); g.put(a, x); a }
+
+fn unit(g: Gpu, p: Pth, name: str, ch: u64, far: u64) -> Unit needs { Metal } {
+    Unit {
+        a0: g.load(p.floats("$name.block.0.alpha", ch)), w: g.load(p.normed("$name.block.1", ch, 7)), b: g.load(p.floats("$name.block.1.bias", ch)), a1: g.load(p.floats("$name.block.2.alpha", ch))
+        mix: Lin { w: g.load(p.normed("$name.block.3", ch, ch)), b: g.load(p.floats("$name.block.3.bias", ch)), k: ch, n: ch, step: ch, lead: 0 }, far, ch
+    }
+}
+
+/// A looking-back convolution written as one product: `taps` moments side by side, moving on by `rate`.
+fn sweep(g: Gpu, p: Pth, name: str, from: u64, to: u64, taps: u64, rate: u64) -> Lin needs { Metal } {
+    let v = p.normed(name, to, from * taps)
+    let w = Vec.filled<f32>(to * from * taps, 0.0)
+    for o in 0..to { for i in 0..from { for j in 0..taps { w[(o * taps + j) * from + i] = v[(o * from + i) * taps + j] } } }
+    Lin { w: g.load(w), b: g.load(p.floats("$name.bias", to)), k: from * taps, n: to, step: from * rate, lead: (taps - rate) * from }
+}
+
+/// A stretching convolution as one product: this moment and the one before give `rate` new moments.
+fn stretch(g: Gpu, p: Pth, name: str, from: u64, to: u64, rate: u64) -> Lin needs { Metal } {
+    let taps = rate * 2
+    let v = p.normed(name, from, to * taps)
+    let w = Vec.filled<f32>(from * to * taps, 0.0)
+    for i in 0..from { for o in 0..to { for j in 0..rate {
+        let row = (j * to + o) * from * 2
+        w[row + i] = v[(i * to + o) * taps + j + rate]
+        w[row + from + i] = v[(i * to + o) * taps + j]
+    } } }
+    let one = p.floats("$name.bias", to)
+    let b: Vec<f32> = []
+    for _j in 0..rate { for o in 0..to { b.push(one[o]) } }
+    Lin { w: g.load(w), b: g.load(b), k: from * 2, n: to * rate, step: from, lead: from }
+}
+
+const LEAD: u64 = 16384
+
+fn Coder.open(g: Gpu, path: str, with_encoder: bool) -> Coder needs { Metal } fails { std.Malformed } {
+    let p = Pth.open(path)?
+    let dec: Vec<Stage> = []
+    let ch: u64 = 2048
+    let at: u64 = 2
+    for rate in [8u64, 6, 5, 2, 2, 2] {
+        let n = "decoder.model.$at.block"
+        let s = "decoder.sr_cond_model.$at"
+        let to = ch / 2
+        // 48 kHz is the last of the four rate settings
+        dec.push(Stage {
+            scale: g.load(p.floats("$s.scale_embed.weight", ch * 4)).plus(ch * 3), shift: g.load(p.floats("$s.bias_embed.weight", ch * 4)).plus(ch * 3), alpha: g.load(p.floats("$n.0.alpha", ch))
+            turn: stretch(g, p, "$n.1", ch, to, rate), units: [unit(g, p, "$n.2", to, 1), unit(g, p, "$n.3", to, 3), unit(g, p, "$n.4", to, 9)], ch, rate
+        })
+        ch = to
+        at += 1
+    }
+    let enc: Vec<Stage> = []
+    let none = At { b: 0 }
+    let idle = Lin { w: none, b: none, k: 0, n: 0, step: 0, lead: 0 }
+    let start = idle
+    let mu = idle
+    if with_encoder {
+        start = sweep(g, p, "encoder.block.0", 1, 128, 7, 1)
+        mu = sweep(g, p, "encoder.fc_mu", 2048, 64, 3, 1)
+        ch = 128
+        at = 1
+        for rate in [2u64, 5, 8, 8] {
+            let n = "encoder.block.$at.block"
+            enc.push(Stage {
+                scale: none, shift: none, alpha: g.load(p.floats("$n.3.alpha", ch)), turn: sweep(g, p, "$n.4", ch, ch * 2, rate * 2, rate)
+                units: [unit(g, p, "$n.0", ch, 1), unit(g, p, "$n.1", ch, 3), unit(g, p, "$n.2", ch, 9)], ch, rate
+            })
+            ch = ch * 2
+            at += 1
+        }
+    }
+    Coder {
+        g, first_w: g.load(p.normed("decoder.model.0", 64, 7)), first_b: g.load(p.floats("decoder.model.0.bias", 64)), dec
+        widen: Lin { w: g.load(p.normed("decoder.model.1", 2048, 64)), b: g.load(p.floats("decoder.model.1.bias", 2048)), k: 64, n: 2048, step: 64, lead: 0 }
+        last_a: g.load(p.floats("decoder.model.8.alpha", 32)), last: sweep(g, p, "decoder.model.9", 32, 1, 7, 1), start, enc, mu
+    }
+}
+
+fn Work.each(w: Work, pipe: u64, bufs: [At], n: u64, ch: u64, far: u64) needs { Metal } {
+    w.run(pipe, bufs, [n.to_i32(), ch.to_i32(), far.to_i32(), 0, 0, 0, 0, 0], (n + 255) / 256, 1, 256)
+    w.fence()
+}
+
+fn Work.lin(w: Work, l: Lin, x: At, y: At, rows: u64) needs { Metal } {
+    let from = At { b: x.b, o: x.o - l.lead * 4 }
+    w.run(w.g.p.mulf, [from, l.w, y, l.b], [rows.to_i32(), l.k.to_i32(), l.n.to_i32(), l.step.to_i32(), 2], (l.n + 63) / 64, (rows + 31) / 32, 128)
+    w.fence()
+}
+
+/// x becomes x plus a filtered copy of itself; `a` and `b` are scratch.
+fn Work.unit(w: Work, u: Unit, x: At, a: At, b: At, rows: u64) needs { Metal } {
+    let n = rows * u.ch
+    w.each(w.g.p.snake, [x, u.a0, a], n, u.ch, 0)
+    w.each(w.g.p.depth, [a, u.w, u.b, b], n, u.ch, u.far)
+    w.each(w.g.p.snake, [b, u.a1, a], n, u.ch, 0)
+    w.lin(u.mix, a, b, rows)
+    w.each(w.g.p.add, [x, b, x], n, 0, 0)
+}
+
+/// Three scratch areas with silence before them. Work goes to the card one stage at a time, so the screen stays smooth.
+fn Coder.decode(c: Coder, z: [f32], skip: u64) -> Vec<f32> needs { Metal } {
+    let g = c.g
+    let total = z.len() / 64
+    let out = Vec.with_capacity<f32>((total - skip) * 1920)
+    // every sound depends only on the past: pieces of 160 frames, each with 40 frames of run-up
+    let size = std.num.min(total, 200)
+    let most = size * 61440 + LEAD
+    let s = [g.buffer(most).plus(LEAD), g.buffer(most).plus(LEAD), g.buffer(most).plus(LEAD)]
+    let done = skip
+    while done < total {
+        let from = if done > 40 { done - 40 } else { 0 }
+        let to = std.num.min(total, from + size)
+        let rows = to - from
+        g.put(s[0], z[from * 64..to * 64])
+        let x = s[0]
+        let y = s[1]
+        let q = s[2]
+        let w = g.work()
+        w.each(g.p.depth, [x, c.first_w, c.first_b, y], rows * 64, 64, 1)
+        w.lin(c.widen, y, x, rows)
+        for t in c.dec {
+            w.each(g.p.scale, [x, t.scale, t.shift, y], rows * t.ch, t.ch, 0)
+            w.each(g.p.snake, [y, t.alpha, q], rows * t.ch, t.ch, 0)
+            w.lin(t.turn, q, x, rows)
+            rows = rows * t.rate
+            for u in t.units { w.unit(u, x, y, q, rows) }
+            w.send()
+            let old = w
+            w = g.work()
+            old.wait()
+        }
+        w.each(g.p.snake, [x, c.last_a, y], rows * 32, 32, 0)
+        w.lin(c.last, y, q, rows)
+        w.each(g.p.tanh, [q, x], rows, 0, 0)
+        w.send()
+        w.wait()
+        out.append_copy(g.get(x.plus((done - from) * 1920), (to - done) * 1920))
+        done = to
+    }
+    for a in s { Metal.free(a.b) }
+    out
+}
+
+/// 16 kHz sound, a whole number of 640-sample frames, into 64 numbers per frame.
+fn Coder.encode(c: Coder, sound: [f32]) -> Vec<f32> needs { Metal } {
+    let g = c.g
+    let rows = sound.len()
+    let most = rows * 128 + LEAD
+    let x = g.buffer(most).plus(LEAD)
+    let y = g.buffer(most).plus(LEAD)
+    let q = g.buffer(most).plus(LEAD)
+    g.put(y, sound)
+    let w = g.work()
+    w.lin(c.start, y, x, rows)
+    for t in c.enc {
+        for u in t.units { w.unit(u, x, y, q, rows) }
+        w.each(g.p.snake, [x, t.alpha, y], rows * t.ch, t.ch, 0)
+        rows = rows / t.rate
+        w.lin(t.turn, y, x, rows)
+    }
+    w.lin(c.mu, x, y, rows)
+    w.send()
+    w.wait()
+    let out = g.get(y, rows * 64)
+    for a in [x, y, q] { Metal.free(a.b) }
+    out
+}

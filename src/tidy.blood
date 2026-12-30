@@ -1,0 +1,433 @@
+namespace voce
+
+/// The editor: a language model that tidies dictated words, read from its own GGUF file.
+@derive(Copy)
+struct Packed { a: At, kind: u64, k: u64, n: u64 }
+
+@derive(Copy)
+struct Rung { n0: At, qkv: Packed, z: Packed, al: Packed, be: Packed, taps: At, a: At, dt: At, even: At, out: Packed, q: Packed, k: Packed, v: Packed, qn: At, kn: At, n1: At, gate: Packed, up: Packed, down: Packed }
+
+/// What is remembered at some point of the text: a memory and the last three rows for each rung of the first kind.
+struct Past { s: At, tail: At }
+
+struct Editor {
+    /// Numbers a row, heads of values in the remembering rungs, heads of questions in the looking ones.
+    wide: u64, heads: u64, eyes: u64
+    g: Gpu, b: u64, rungs: Vec<Rung>, last: At, table: Packed, f: File, freqs: At
+    id: Map<str, u64>, piece: Vec<str>, base: Past, base_n: u64, one: Past, two: Past, keys: At, values: At, rows: Rows
+}
+
+/// Scratch for a run of rows.
+struct Rows { x: At, a: At, big: At, wide: At, z: At, al: At, be: At, m: At, q: At, y: At, best: At }
+
+const VOCAB: u64 = 248320
+/// The longest text the editor holds, and how much of it goes in one run.
+const REACH: u64 = 4096
+const RUN: u64 = 256
+const END: u64 = 248046
+
+/// Walks through the head of a GGUF file.
+struct Walk { b: Vec<u8>, p: u64 }
+
+fn Walk.num(mut w: Walk, n: u64) -> u64 { let v = le(w.b, w.p, n); w.p += n; v }
+
+fn Walk.text(mut w: Walk) -> str { let n = w.num(8); let s = std.text.from_utf8(w.b.slice(w.p, w.p + n)) ?? ""; w.p += n; s }
+
+fn width(kind: u64) -> u64 { if kind == 8 || kind >= 10 { 8 } else if kind >= 4 && kind <= 6 { 4 } else if kind == 2 || kind == 3 { 2 } else { 1 } }
+
+fn Walk.skip(mut w: Walk, kind: u64) {
+    if kind == 8 { let _ = w.text() }
+    else if kind == 9 { let e = w.num(4); let n = w.num(8); if e == 8 { for _i in 0..n { let k = w.num(8); w.p += k } } else { w.p += n * width(e) } }
+    else { w.p += width(kind) }
+}
+
+/// Room for what the remembering rungs keep: `n` of them with `heads` heads.
+fn Gpu.past(g: Gpu, n: u64, heads: u64) -> Past needs { Metal } { Past { s: g.buffer(n * heads * 16384), tail: g.buffer(n * 3 * (4096 + heads * 128)) } }
+
+fn Editor.open(g: Gpu, path: str) -> Editor needs { Metal } fails { std.Malformed } {
+    let f = File.open(path)?
+    let w = Walk { b: f.bytes(0, std.num.min(f.len, 16 << 20)), p: 8 }
+    let tensors = w.num(8)
+    let facts = w.num(8)
+    let id: Map<str, u64> = Map.new()
+    let piece: Vec<str> = []
+    for _i in 0..facts {
+        let name = w.text()
+        let kind = w.num(4)
+        if name == "tokenizer.ggml.tokens" {
+            let _ = w.num(4)
+            for i in 0..w.num(8) { let t = w.text(); piece.push(t.clone()); id.insert(t, i) }
+        } else { w.skip(kind) }
+    }
+    let at: Map<str, Packed> = Map.new()
+    let found: Vec<str> = []
+    let page: u64 = 16384
+    let b = Metal.m4(g.dev, sel(c"newBufferWithBytesNoCopy:length:options:deallocator:"), f.base, (f.len + page - 1) / page * page, 0, 0)
+    if b == 0 { stop("the card cannot see $path") }
+    for _i in 0..tensors {
+        let name = w.text()
+        let d = w.num(4)
+        let k = w.num(8)
+        let n: u64 = 1
+        for _j in 1..d { n = n * w.num(8) }
+        let kind = w.num(4)
+        let o = w.num(8)
+        at.insert(name.clone(), Packed { a: At { b, o }, kind, k, n })
+        found.push(name)
+    }
+    let start = (w.p + 31) / 32 * 32
+    for name in found { let t = at.lookup(name); if t is .Some(p) { at.insert(name.clone(), Packed { a: At { b, o: p.a.o + start }, ..p }) } }
+    // the last block only guesses ahead and is not used
+    let tall: u64 = 0
+    while at.contains("blk.${tall + 1}.attn_norm.weight") { tall += 1 }
+    let rungs: Vec<Rung> = []
+    for i in 0..tall {
+        let r = "blk.$i"
+        let full = i % 4 == 3
+        let none = part(at, "output_norm.weight")
+        rungs.push(Rung {
+            n0: part(at, "$r.attn_norm.weight").a, n1: part(at, "$r.post_attention_norm.weight").a, gate: part(at, "$r.ffn_gate.weight"), up: part(at, "$r.ffn_up.weight"), down: part(at, "$r.ffn_down.weight")
+            qkv: if full { none } else { part(at, "$r.attn_qkv.weight") }, z: if full { none } else { part(at, "$r.attn_gate.weight") }
+            al: if full { none } else { part(at, "$r.ssm_alpha.weight") }, be: if full { none } else { part(at, "$r.ssm_beta.weight") }
+            taps: if full { none.a } else { part(at, "$r.ssm_conv1d.weight").a }, a: if full { none.a } else { part(at, "$r.ssm_a").a }, dt: if full { none.a } else { part(at, "$r.ssm_dt.bias").a }
+            even: if full { none.a } else { part(at, "$r.ssm_norm.weight").a }, out: part(at, if full { "$r.attn_output.weight" } else { "$r.ssm_out.weight" })
+            q: if full { part(at, "$r.attn_q.weight") } else { none }, k: if full { part(at, "$r.attn_k.weight") } else { none }, v: if full { part(at, "$r.attn_v.weight") } else { none }
+            qn: if full { part(at, "$r.attn_q_norm.weight").a } else { none.a }, kn: if full { part(at, "$r.attn_k_norm.weight").a } else { none.a }
+        })
+    }
+    let fr: Vec<f32> = []
+    for i in 0..32u64 { fr.push((-(1.0e7f64).ln() * i.to_f64() / 32.0).exp().to_f32()) }
+    let wide = part(at, "token_embd.weight").k
+    let heads = part(at, "blk.0.ssm_alpha.weight").n
+    let eyes = part(at, "blk.3.attn_q.weight").n / 512
+    let up = part(at, "blk.0.ffn_up.weight").n
+    let row = 4096 + heads * 128
+    let some = tall * 3 / 4
+    Editor {
+        wide, heads, eyes, g, b, rungs, last: part(at, "output_norm.weight").a, table: part(at, "token_embd.weight"), f, freqs: g.load(fr), id, piece
+        base: g.past(some, heads), base_n: 0, one: g.past(some, heads), two: g.past(some, heads), keys: g.buffer(tall / 4 * REACH * eyes * 64), values: g.buffer(tall / 4 * REACH * eyes * 64)
+        rows: Rows {
+            x: g.buffer(RUN * wide), a: g.buffer(RUN * up / 2), big: g.buffer((RUN + 3) * std.num.max(row, up)), wide: g.buffer(RUN * std.num.max(row, up)), z: g.buffer(RUN * std.num.max(wide, heads * 128)), al: g.buffer(RUN * heads), be: g.buffer(RUN * heads), m: g.buffer(RUN * eyes * 512), q: g.buffer(RUN * eyes * 256)
+            y: g.buffer(RUN * VOCAB / 16), best: g.buffer(RUN + 8)
+        }
+    }
+}
+
+fn part(at: Map<str, Packed>, name: str) -> Packed needs { Metal } {
+    let p = at.lookup(name)
+    if p.is_none() { stop("no weight called $name") }
+    p ?? Packed { a: At { b: 0 }, kind: 0, k: 0, n: 0 }
+}
+
+/// y = x * t, for `m` rows of halves (room for a multiple of 32). Does not fence.
+fn Work.packed(w: Work, t: Packed, x: At, y: At, m: u64) needs { Metal } {
+    let p = w.g.p
+    let one = m == 1
+    let size = if t.kind == 12 { 144 } else if t.kind == 13 { 176 } else if t.kind == 14 { 210 } else if t.kind == 8 { 272 } else { 1024 }
+    let form = [m.to_i32(), t.k.to_i32(), t.n.to_i32(), size]
+    if t.kind == 0 { w.run(if one { p.p32one } else { p.p32many }, [x, t.a, y], form, (t.n + 3) / 4, if one { 1 } else { (m + 7) / 8 }, 32) }
+    else if one { w.run(if t.kind == 12 { p.p4one } else if t.kind == 13 { p.p5one } else if t.kind == 14 { p.p6one } else { p.p8one }, [x, t.a, y], form, (t.n + 3) / 4, 1, 32) }
+    else if m <= 48 { w.near(); w.run(if t.kind == 12 { p.s4 } else if t.kind == 13 { p.s5 } else if t.kind == 14 { p.s6 } else { p.s8 }, [x, t.a, y], form, t.n / 32, 1, 32) }
+    else { w.near(); w.run(if t.kind == 12 { p.t4 } else if t.kind == 13 { p.t5 } else if t.kind == 14 { p.t6 } else { p.t8 }, [x, t.a, y], form, t.n / 32, (m + 95) / 96, 32) }
+}
+
+/// Fast memory for one group: 32 columns of 256 halves, and three tiles of 32 by 32 sums.
+fn Work.near(w: Work) needs { Metal } {
+    let s = sel(c"setThreadgroupMemoryLength:atIndex:")
+    let _ = Metal.m2(w.e, s, 16384, 0)
+    let _ = Metal.m2(w.e, s, 12288, 1)
+}
+
+fn Work.rms(w: Work, x: At, by: At, y: At, rows: u64, wide: u64) needs { Metal } { w.run(w.g.p.rms, [x, by, y], [wide.to_i32(), 0, 0, 0, 0, 0, 0, 0], rows, 1, 32) }
+
+/// The numbers behind a piece of text, widened from six bits.
+fn Editor.meaning(e: Editor, id: u64, mut out: Vec<f32>) needs { Metal } {
+    let b = e.f.bytes(e.table.a.o + id * e.wide / 256 * 210, e.wide / 256 * 210)
+    for k in 0..e.wide / 256 {
+        let o = k * 210
+        let d = std.f16.from_bits(le(b, o + 208, 2).to_u16()).to_f32()
+        for i in 0..256u64 {
+            let half = i / 128
+            let sub = i % 128 / 32
+            let l = i % 32
+            let lo = (b[o + half * 64 + sub % 2 * 32 + l] >> (sub / 2 * 4).to_u8()) & 15
+            let hi = (b[o + 128 + half * 32 + l] >> (sub * 2).to_u8()) & 3
+            out.push(((lo | (hi << 4)).to_f32() - 32.0) * d * b[o + 192 + i / 16].to_i8().to_f32())
+        }
+    }
+}
+
+/// Runs `ids`, that follow `first` earlier ones, from what `from` remembers; `to` will remember the point after the first `keep`.
+/// Returns the likeliest next piece after each row from `ask` on.
+fn Editor.run(e: Editor, ids: [u64], first: u64, from: Past, to: Past, keep: u64, ask: u64) -> Vec<u64> needs { Metal } {
+    let g = e.g
+    let p = g.p
+    let n = ids.len()
+    let r = e.rows
+    let row = 4096 + e.heads * 128
+    let kv = e.eyes * 64
+    let x: Vec<f32> = Vec.with_capacity<f32>(n * e.wide)
+    for id in ids { e.meaning(id, mut x) }
+    g.put(r.x, x)
+    let pool = Metal.pool()
+    let w = g.work()
+    let rank: u64 = 0
+    let full: u64 = 0
+    for l in e.rungs {
+        w.rms(r.x, l.n0, r.a, n, e.wide)
+        w.fence()
+        if l.qkv.n > 0 && l.qkv.n == row {
+            let s = rank * e.heads * 16384
+            let t = rank * 3 * row
+            w.all(p.copy, [from.tail.plus(t), r.big], 3 * row)
+            w.packed(l.qkv, r.a, r.big.plus(3 * row), n)
+            w.packed(l.z, r.a, r.z, n)
+            w.packed(l.al, r.a, r.al, n)
+            w.packed(l.be, r.a, r.be, n)
+            w.fence()
+            w.all(p.copy, [r.big.plus(keep * row), to.tail.plus(t)], 3 * row)
+            w.run(p.taps4, [r.big, l.taps, r.wide], [(n * row).to_i32(), row.to_i32(), 0, 0, 0, 0, 0, 0], (n * row + 255) / 256, 1, 256)
+            w.fence()
+            w.run(p.unit, [r.wide], [row.to_i32(), 0, 0, 0, 0, 0, 0, 0], 32, n, 32)
+            w.fence()
+            w.run(p.recall, [r.wide, r.al, r.be, l.a, l.dt, from.s.plus(s), to.s.plus(s), r.m], [n.to_i32(), keep.to_i32(), e.heads.to_i32(), 0, 0, 0, 0, 0], e.heads * 4, 1, 32)
+            w.fence()
+            w.run(p.close16, [r.m, l.even, r.z, r.a], [e.heads.to_i32(), 0, 0, 0, 0, 0, 0, 0], e.heads, n, 32)
+            rank += 1
+        } else {
+            let k = e.keys.plus(full * REACH * kv)
+            let v = e.values.plus(full * REACH * kv)
+            w.packed(l.q, r.a, r.m, n)
+            w.packed(l.k, r.a, r.wide, n)
+            w.packed(l.v, r.a, v.plus(first * kv), n)
+            w.fence()
+            w.run(p.spin, [r.m, l.qn, e.freqs, r.q], [first.to_i32(), 512, e.eyes.to_i32(), 0, 0, 0, 0, 0], e.eyes, n, 32)
+            w.run(p.spin, [r.wide, l.kn, e.freqs, k.plus(first * kv)], [first.to_i32(), 256, (e.eyes / 4).to_i32(), 0, 0, 0, 0, 0], e.eyes / 4, n, 32)
+            w.fence()
+            w.run(p.seek, [r.q, k, v, r.m, r.a], [first.to_i32(), e.eyes.to_i32(), 0, 0, 0, 0, 0, 0], e.eyes, n, 32)
+            full += 1
+        }
+        w.fence()
+        w.packed(l.out, r.a, r.z, n)
+        w.fence()
+        w.all(p.add, [r.x, r.z, r.x], n * e.wide)
+        w.fence()
+        w.rms(r.x, l.n1, r.a, n, e.wide)
+        w.fence()
+        w.packed(l.gate, r.a, r.big, n)
+        w.packed(l.up, r.a, r.wide, n)
+        w.fence()
+        w.all(p.gate8, [r.big, r.wide, r.a], n * l.up.n)
+        w.fence()
+        w.packed(l.down, r.a, r.z, n)
+        w.fence()
+        w.all(p.add, [r.x, r.z, r.x], n * e.wide)
+        w.fence()
+    }
+    let asked = n - ask
+    w.rms(r.x.plus(ask * e.wide), e.last, r.a, asked, e.wide)
+    w.fence()
+    if asked == 1 {
+        w.packed(e.table, r.a, r.big, 1)
+        w.fence()
+        w.run(p.crest, [r.big, r.y], [0, 0, 0, 0, 0, 0, 0, 0], VOCAB / 32, 1, 32)
+    } else {
+        w.near()
+        w.run(if asked <= 48 { p.s6top } else { p.t6top }, [r.a, e.table.a, r.y], [asked.to_i32(), e.wide.to_i32(), VOCAB.to_i32(), 210], VOCAB / 32, if asked <= 48 { 1 } else { (asked + 95) / 96 }, 32)
+    }
+    w.fence()
+    w.run(p.pick, [r.y, r.best], [(VOCAB / 32).to_i32(), 0, 0, 0, 0, 0, 0, 0], asked, 1, 32)
+    w.send()
+    w.wait()
+    if g_talks() { line("  round of $n rows, $asked to choose: ${(w.spent() * 1.0e6).to_u64()} us") }
+    Metal.drain(pool)
+    let out: Vec<u64> = []
+    for v in g.get(r.best, asked) { out.push(v.to_u64()) }
+    out
+}
+
+fn g_talks() -> bool needs { Metal } { Metal.getenv(c"VOCE_GIRI") != 0 }
+
+fn letter(c: u32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 0xAA || c == 0xB5 || c == 0xBA || (c >= 0xC0 && c != 0xD7 && c != 0xF7 && !(c >= 0x2000 && c <= 0x2BFF) && !(c >= 0x3000 && c <= 0x3004) && !(c >= 0x3008 && c <= 0x3020) && !(c >= 0xFE00 && c <= 0xFE6F) && !(c >= 0xFF00 && c <= 0xFF20) && c < 0x1F000)
+}
+
+fn digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+fn blank(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x3000 }
+
+fn line_end(c: u32) -> bool { c == 10 || c == 13 }
+
+/// Splits text the way the editor was taught: words with the sign before them, single digits, runs of signs, runs of spaces.
+fn chunks(text: str) -> Vec<str> {
+    let c: Vec<u32> = []
+    for x in text.chars() { let v: u32 = x; c.push(v) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = c.len()
+    while i < n {
+        let j = i
+        let lower = if i + 1 < n && c[i] == 39 { c[i + 1] | 32 } else { 0 }
+        let next = if i + 2 < n { c[i + 2] | 32 } else { 0 }
+        if lower == 115 || lower == 116 || lower == 109 || lower == 100 { j = i + 2 }
+        else if (lower == 114 && next == 101) || (lower == 118 && next == 101) || (lower == 108 && next == 108) { j = i + 3 }
+        else if letter(c[i]) || (!line_end(c[i]) && !digit(c[i]) && i + 1 < n && letter(c[i + 1])) { j = i + 1; while j < n && letter(c[j]) { j += 1 } }
+        else if digit(c[i]) { j = i + 1 }
+        else {
+            let k = if c[i] == 32 { i + 1 } else { i }
+            let m = k
+            while m < n && !blank(c[m]) && !letter(c[m]) && !digit(c[m]) { m += 1 }
+            if m > k { while m < n && line_end(c[m]) { m += 1 }; j = m }
+            else {
+                let e = i
+                let cut: u64 = 0
+                while e < n && blank(c[e]) { if line_end(c[e]) { cut = e + 1 }; e += 1 }
+                j = if cut > 0 { cut } else if e < n && e - i > 1 { e - 1 } else { e }
+            }
+        }
+        let s = ""
+        for q in i..j { s.push_char(std.text.Char(c[q])) }
+        out.push(s)
+        i = j
+    }
+    out
+}
+
+/// Bytes wear printable clothes in the table of pieces.
+fn dress(b: u8) -> u32 {
+    let v = b.to_u32()
+    if (v >= 33 && v <= 126) || (v >= 161 && v <= 172) || v >= 174 { v } else if v <= 32 { 256 + v } else if v <= 160 { 256 + v - 127 + 33 } else { 323 }
+}
+
+fn undress(c: u32) -> u8 { if c < 256 { c.to_u8() } else if c <= 288 { (c - 256).to_u8() } else if c < 323 { (c - 256 + 127 - 33).to_u8() } else { 173 } }
+
+fn Editor.cut(e: Editor, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in chunks(text) {
+        let bits: Vec<str> = []
+        for b in std.bytes.of_str(w) { let s = ""; s.push_char(std.text.Char(dress(b))); bits.push(s) }
+        // the pair that makes the earliest piece of the table goes first
+        while bits.len() > 1 {
+            let best = std.u64.MAX
+            let at: u64 = 0
+            for i in 0..bits.len() - 1 { let r = e.id.lookup("${bits[i]}${bits[i + 1]}") ?? std.u64.MAX; if r < best { best = r; at = i } }
+            if best == std.u64.MAX { break }
+            let next: Vec<str> = []
+            for i in 0..bits.len() { if i == at { next.push("${bits[i]}${bits[i + 1]}") } else if i != at + 1 { next.push(bits[i].clone()) } }
+            bits = next
+        }
+        for b in bits { out.push(e.id.lookup(b) ?? 0) }
+    }
+    out
+}
+
+fn Editor.join(e: Editor, ids: [u64]) -> str {
+    let raw: Vec<u8> = []
+    for i in ids { if i < 248044 { for c in e.piece[i].chars() { raw.push(undress(c)) } } }
+    std.text.from_utf8(raw) ?? ""
+}
+
+/// Reads the standing orders once; every text starts from there.
+fn Editor.learn(mut e: Editor, orders: str) needs { Metal } {
+    let ids: Vec<u64> = [248045]
+    ids.append_move(e.cut("system\n$orders"))
+    ids.push(END)
+    ids.append_move(e.cut("\n"))
+    ids.push(248045)
+    ids.append_move(e.cut("user\n<transcript>\n"))
+    let zero = e.g.past(e.rungs.len() * 3 / 4, e.heads)
+    e.base = e.go(ids, 0, zero)
+    e.base_n = ids.len()
+    e.one = e.g.past(e.rungs.len() * 3 / 4, e.heads)
+    e.two = e.g.past(e.rungs.len() * 3 / 4, e.heads)
+}
+
+/// Runs a long stretch in pieces, remembering its end.
+fn Editor.go(e: Editor, ids: [u64], first: u64, from: Past) -> Past needs { Metal } {
+    let a = Past { ..from }
+    let b = e.g.past(e.rungs.len() * 3 / 4, e.heads)
+    let i: u64 = 0
+    while i < ids.len() {
+        let n = std.num.min(ids.len() - i, RUN)
+        let _ = e.run(ids[i..i + n], first + i, a, b, n, n - 1)
+        let t = Past { ..a }
+        a = Past { ..b }
+        b = Past { ..t }
+        i += n
+    }
+    Metal.free(b.s.b)
+    Metal.free(b.tail.b)
+    a
+}
+
+/// The tidied text. The text itself is offered as the answer and the model checks many pieces at once; where it differs, its own choice wins.
+fn Editor.tidy(mut e: Editor, text: str) -> str needs { Metal } {
+    let own = e.cut(text)
+    let limit = own.len() * 3 / 2 + 32
+    if own.len() == 0 || e.base_n + own.len() * 2 + limit + 64 > REACH { return text.clone() }
+    let wait = e.cut("$text\n</transcript>\n\nOutput only the cleaned transcript.")
+    wait.push(END)
+    wait.append_move(e.cut("\n"))
+    wait.push(248045)
+    wait.append_move(e.cut("assistant\n"))
+    wait.push(248068)
+    wait.append_move(e.cut("\n\n"))
+    wait.push(248069)
+    wait.append_move(e.cut("\n\n"))
+    let src = own.clone()
+    src.push(END)
+    let first = e.base_n
+    let out: Vec<u64> = []
+    let sp: u64 = 0
+    let from = Past { ..e.base }
+    let a = Past { ..e.one }
+    let b = Past { ..e.two }
+    // what cannot fit with the offer in one run goes ahead of it
+    while wait.len() > RUN - 32 {
+        let n = std.num.min(wait.len() - 1, RUN)
+        let _ = e.run(wait[0..n], first, from, a, n, n - 1)
+        first += n
+        wait = wait.slice(n, wait.len())
+        from = Past { ..a }
+        a = Past { ..b }
+        b = Past { ..from }
+    }
+    let bold: u64 = RUN
+    let lost = false
+    while true {
+        let offer = src.slice(sp, std.num.min(src.len(), sp + if lost { 0 } else if bold == 16 { 16 - std.num.min(wait.len(), 16) } else { RUN - wait.len() }))
+        let ids = wait.clone()
+        for i in offer { ids.push(i) }
+        let said = e.run(ids, first, from, a, wait.len(), wait.len() - 1)
+        first += wait.len()
+        let t = Past { ..a }
+        a = Past { ..b }
+        b = Past { ..t }
+        from = Past { ..t }
+        let m: u64 = 0
+        while m < offer.len() && offer[m] == said[m] { m += 1 }
+        if g_talks() { line("  taken $m of ${offer.len()}") }
+        wait = offer.slice(0, m)
+        for i in wait { out.push(i) }
+        if out.len() > 0 && out[out.len() - 1] == END { out.truncate(out.len() - 1); break }
+        sp += m
+        let own_word = said[m]
+        if own_word == END || out.len() > limit { break }
+        out.push(own_word)
+        wait.push(own_word)
+        // find where the text goes on: right after the longest run of last pieces that the text also has, then the nearest one
+        let best: u64 = 0
+        let far = std.u64.MAX
+        let to = sp
+        for at in 0..src.len() - 1 {
+            let k: u64 = 0
+            while k < 6 && k <= at && k < out.len() && src[at - k] == out[out.len() - 1 - k] { k += 1 }
+            let d = if at + 1 > sp { at + 1 - sp } else { sp - at - 1 }
+            if (k > 2 || (k == 2 && d < 48) || (k == 1 && d < 16)) && (k > best || (k == best && d < far)) { best = k; far = d; to = at + 1 }
+        }
+        lost = best == 0
+        sp = to
+        bold = 16
+    }
+    e.join(out).trim().clone()
+}

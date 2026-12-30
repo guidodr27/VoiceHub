@@ -1,0 +1,522 @@
+namespace voce
+
+/// Reads the pieces of an ONNX file: numbers, then pieces inside pieces.
+struct Piece { tag: u64, n: u64, at: u64, len: u64 }
+
+fn varint(b: [u8], mut p: u64) -> u64 {
+    let r: u64 = 0
+    let s: u64 = 0
+    while p < b.len() {
+        let x = b[p].to_u64()
+        p += 1
+        if s < 64 { r = r | ((x & 127) << s) }
+        s += 7
+        if x < 128 { break }
+    }
+    r
+}
+
+/// The fields of one message. The last may run past the end of `b`: only its place is needed.
+fn pieces(b: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let p: u64 = 0
+    while p < b.len() {
+        let t = varint(b, mut p)
+        let kind = t & 7
+        if kind == 0 { let v = varint(b, mut p); out.push(Piece { tag: t >> 3, n: v, at: p, len: 0 }) }
+        else if kind == 2 { let n = varint(b, mut p); out.push(Piece { tag: t >> 3, n: 0, at: p, len: n }); p += n }
+        else if kind == 5 { out.push(Piece { tag: t >> 3, n: 0, at: p, len: 4 }); p += 4 }
+        else if kind == 1 { out.push(Piece { tag: t >> 3, n: 0, at: p, len: 8 }); p += 8 }
+        else { break }
+    }
+    out
+}
+
+fn words_of(b: Vec<u8>, p: Piece) -> str { std.text.from_utf8(b.slice(p.at, p.at + p.len)) ?? "" }
+
+/// A table of the file: where it lies, its kind (1 real, 2 whole 0..255, 3 whole -128..127) and how many numbers it has.
+@derive(Copy)
+struct Table { at: u64, kind: u64, n: u64, lone: f32 }
+
+/// An ONNX file: its tables, and for each step of the sum what goes into it.
+struct Onnx { f: File, b: u64, tables: Map<str, Table>, steps: Map<str, Vec<str>> }
+
+fn Onnx.open(g: Gpu, path: str) -> Onnx needs { Metal } fails { std.Malformed } {
+    let f = File.open(path)?
+    let tables: Map<str, Table> = Map.new()
+    let steps: Map<str, Vec<str>> = Map.new()
+    // the file is one message; its seventh field is the graph
+    let at: u64 = 0
+    let end = f.len
+    let inside = false
+    while at < end {
+        let head = f.bytes(at, std.num.min(24, end - at))
+        let p: u64 = 0
+        let t = varint(head, mut p)
+        let n = varint(head, mut p)
+        if t & 7 != 2 { at += p; continue }
+        if !inside {
+            if t >> 3 == 7 { inside = true; end = at + p + n; at += p } else { at += p + n }
+            continue
+        }
+        let body = at + p
+        if t >> 3 == 1 {
+            let b = f.bytes(body, n)
+            let into: Vec<str> = []
+            let outs: Vec<str> = []
+            for q in pieces(b) { if q.tag == 1 { into.push(words_of(b, q)) } else if q.tag == 2 { outs.push(words_of(b, q)) } }
+            if outs.len() > 0 { steps.insert(outs[0].clone(), into) }
+        }
+        if t >> 3 == 5 {
+            let b = f.bytes(body, std.num.min(n, 400))
+            let name = ""
+            let x = Table { at: 0, kind: 0, n: 1, lone: 0.0 }
+            for q in pieces(b) {
+                if q.tag == 1 {
+                    if q.len == 0 { x.n = x.n * q.n } else { let z = q.at; while z < q.at + q.len { x.n = x.n * varint(b, mut z) } }
+                }
+                if q.tag == 2 { x.kind = q.n }
+                if q.tag == 8 { name = words_of(b, q) }
+                if q.tag == 9 { x.at = body + q.at }
+                if q.tag == 4 && q.len == 4 { x.lone = std.f32.from_bits(le(b, q.at, 4).to_u32()) }
+                if q.tag == 5 { let z = q.at; x.lone = if q.len == 0 { q.n.to_f32() } else { varint(b, mut z).to_i64().to_f32() } }
+            }
+            // a single number written as raw bytes
+            if x.n == 1 && x.at > 0 {
+                let raw = f.bytes(x.at, if x.kind == 1 { 4 } else { 1 })
+                x.lone = if x.kind == 1 { std.f32.from_bits(le(raw, 0, 4).to_u32()) } else if x.kind == 3 { raw[0].to_i8().to_f32() } else { raw[0].to_f32() }
+            }
+            tables.insert(name, x)
+        }
+        at = body + n
+    }
+    let page: u64 = 16384
+    let b = Metal.m4(g.dev, sel(c"newBufferWithBytesNoCopy:length:options:deallocator:"), f.base, (f.len + page - 1) / page * page, 0, 0)
+    if b == 0 { stop("the card cannot see $path") }
+    Onnx { f, b, tables, steps }
+}
+
+fn Onnx.table(o: Onnx, name: str) -> Table needs { Metal } {
+    let t = o.tables.lookup(name)
+    if t.is_none() { stop("no table called $name") }
+    t ?? Table { at: 0, kind: 0, n: 0, lone: 0.0 }
+}
+
+/// What goes into the step that makes `name`.
+fn Onnx.into(o: Onnx, name: str, i: u64) -> str needs { Metal } {
+    let v: Vec<str> = o.steps.get(name) ?? []
+    if i >= v.len() { stop("no step called $name") }
+    v[i].clone()
+}
+
+/// The numbers of a table, widened with its scale and zero when it is made of whole ones.
+fn Onnx.wide(o: Onnx, name: str) -> Vec<f32> needs { Metal } {
+    let t = o.table(name)
+    let out = Vec.with_capacity<f32>(t.n)
+    if t.kind == 1 {
+        let raw = o.f.bytes(t.at, t.n * 4)
+        for i in 0..t.n { out.push(std.f32.from_bits(le(raw, i * 4, 4).to_u32())) }
+    } else {
+        let base = name.replace("_quantized", "")
+        let scale = o.table("${base}_scale").lone
+        let zero = o.table("${base}_zero_point").lone
+        for x in o.f.bytes(t.at, t.n) { out.push(((if t.kind == 3 { x.to_i8().to_f32() } else { x.to_f32() }) - zero) * scale) }
+    }
+    out
+}
+
+/// A product with 8-bit weights left in the file.
+@derive(Copy)
+struct Dense8 { w: At, b: At, has: bool, k: u64, n: u64, scale: f32, zero: f32, across: bool }
+
+fn Onnx.dense(o: Onnx, name: str, k: u64, n: u64, across: bool) -> Dense8 needs { Metal } {
+    let base = name.replace("_quantized", "")
+    let a = At { b: o.b, o: o.table(name).at }
+    Dense8 { w: a, b: a, has: false, k, n, scale: o.table("${base}_scale").lone, zero: o.table("${base}_zero_point").lone, across }
+}
+
+fn Onnx.pair(o: Onnx, g: Gpu, a: str, b: str) -> At needs { Metal } {
+    let v = o.wide(a)
+    v.append_move(o.wide(b))
+    g.load(v)
+}
+
+/// The product made by the step at `path`.
+fn Onnx.flat(o: Onnx, path: str, k: u64, n: u64) -> Dense8 needs { Metal } { o.dense(o.into("$path/MatMul_output_0_output_quantized", 1), k, n, false) }
+
+fn Onnx.with(o: Onnx, g: Gpu, d: Dense8, name: str) -> Dense8 needs { Metal } { Dense8 { b: g.load(o.wide(name)), has: true, ..d } }
+
+@derive(Copy)
+struct Fold { n0: At, up0: Dense8, down0: Dense8, n1: At, q: Dense8, k: Dense8, v: Dense8, far: Dense8, uv: At, o: Dense8, n2: At, wide: Dense8, taps: At, shift: At, thin: Dense8, n3: At, up1: Dense8, down1: Dense8, last: At }
+
+/// The part that guesses the next piece of a word from those before.
+struct Memory { w0: Vec<f32>, r0: Vec<f32>, b0: Vec<f32>, w1: Vec<f32>, r1: Vec<f32>, b1: Vec<f32> }
+
+struct Ear {
+    g: Gpu, enc: Onnx, dec: Onnx, folds: Vec<Fold>, c0: At, b0: At, c2: At, b2: At, p3: Dense8, c5: At, b5: At, p6: Dense8, out: Dense8
+    mem: Memory, ew: Vec<f32>, eb: Vec<f32>, pw: Vec<f32>, pb: Vec<f32>, jw: Vec<f32>, jb: Vec<f32>, tokens: Vec<str>, bank: Vec<f32>
+}
+
+const BANDS: u64 = 128
+const BLANK: u64 = 8192
+
+fn to_hz(m: f64) -> f64 { if m < 15.0 { m * 200.0 / 3.0 } else { 1000.0 * ((m - 15.0) * (6.4f64).ln() / 27.0).exp() } }
+
+/// The bands of hearing: 128 triangles on the scale of pitch, over 257 frequencies up to 8 kHz.
+fn bank() -> Vec<f32> {
+    let top = 15.0 + (8.0f64).ln() / (6.4f64).ln() * 27.0
+    let e: Vec<f64> = []
+    for i in 0..BANDS + 2 { e.push(to_hz(top * i.to_f64() / (BANDS + 1).to_f64())) }
+    let out: Vec<f32> = []
+    for b in 0..BANDS {
+        for k in 0..257u64 {
+            let f = k.to_f64() * 31.25
+            let u = std.num.min((f - e[b]) / (e[b + 1] - e[b]), (e[b + 2] - f) / (e[b + 2] - e[b + 1]))
+            out.push((std.num.max(u, 0.0) * 2.0 / (e[b + 2] - e[b])).to_f32())
+        }
+    }
+    out
+}
+
+/// Fast Fourier transform of 512 complex numbers, in place.
+fn turn512(mut re: Vec<f64>, mut im: Vec<f64>, cs: [f64], sn: [f64]) {
+    let j: u64 = 0
+    for i in 1..512u64 {
+        let bit: u64 = 256
+        while j & bit != 0 { j = j ^ bit; bit = bit >> 1 }
+        j = j | bit
+        if i < j { let a = re[i]; re[i] = re[j]; re[j] = a; let b = im[i]; im[i] = im[j]; im[j] = b }
+    }
+    let len: u64 = 2
+    while len <= 512 {
+        let half = len / 2
+        let step = 512 / len
+        let i: u64 = 0
+        while i < 512 {
+            for k in 0..half {
+                let c = cs[k * step]
+                let s = sn[k * step]
+                let p = i + k
+                let q = p + half
+                let xr = re[q] * c - im[q] * s
+                let xi = re[q] * s + im[q] * c
+                re[q] = re[p] - xr; im[q] = im[p] - xi
+                re[p] = re[p] + xr; im[p] = im[p] + xi
+            }
+            i += len
+        }
+        len = len * 2
+    }
+}
+
+/// The sound with its high notes brought up; silence outside.
+fn sharp(x: [f32], i: i64) -> f64 {
+    if i < 0 || i >= x.len().to_i64() { return 0.0 }
+    let u = i.to_u64()
+    x[u].to_f64() - (if u > 0 { 0.97 * x[u - 1].to_f64() } else { 0.0 })
+}
+
+/// How loud each band is every 10 ms, evened out band by band: rows of 128.
+fn hear(x: [f32], bank: [f32]) -> Vec<f32> {
+    let rows = x.len() / 160
+    let cs: Vec<f64> = []
+    let sn: Vec<f64> = []
+    for k in 0..256u64 { let a = -2.0 * std.f64.PI * k.to_f64() / 512.0; cs.push(a.cos()); sn.push(a.sin()) }
+    let win: Vec<f64> = []
+    for i in 0..400u64 { win.push(0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / 399.0).cos()) }
+    // where each band starts and ends, to skip the empty part
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    for b in 0..BANDS {
+        let lo: u64 = 257
+        let hi: u64 = 0
+        for k in 0..257u64 { if bank[b * 257 + k] > 0.0 { lo = std.num.min(lo, k); hi = k + 1 } }
+        from.push(std.num.min(lo, hi)); to.push(hi)
+    }
+    let out = Vec.filled<f32>(rows * BANDS, 0.0)
+    let r: u64 = 0
+    // two moments at a time: one in the real part, one in the other
+    while r < rows {
+        let re = Vec.filled<f64>(512, 0.0)
+        let im = Vec.filled<f64>(512, 0.0)
+        for i in 0..400u64 {
+            let at = (r * 160 + i).to_i64() - 200
+            re[56 + i] = sharp(x, at) * win[i]
+            if r + 1 < rows { im[56 + i] = sharp(x, at + 160) * win[i] }
+        }
+        turn512(mut re, mut im, cs, sn)
+        for two in 0..2u64 {
+            if r + two >= rows { break }
+            let pow: Vec<f64> = Vec.with_capacity<f64>(257)
+            for k in 0..257u64 {
+                let z = (512 - k) % 512
+                let a = if two == 0 { (re[k] + re[z]) / 2.0 } else { (im[k] + im[z]) / 2.0 }
+                let b = if two == 0 { (im[k] - im[z]) / 2.0 } else { (re[z] - re[k]) / 2.0 }
+                pow.push(a * a + b * b)
+            }
+            for b in 0..BANDS {
+                let s: f64 = 0.0
+                for k in from[b]..to[b] { s += pow[k] * bank[b * 257 + k].to_f64() }
+                out[(r + two) * BANDS + b] = (s + 5.960464477539063e-8).ln().to_f32()
+            }
+        }
+        r += 2
+    }
+    for b in 0..BANDS {
+        let s: f64 = 0.0
+        for i in 0..rows { s += out[i * BANDS + b].to_f64() }
+        let m = s / rows.to_f64()
+        let v: f64 = 0.0
+        for i in 0..rows { let d = out[i * BANDS + b].to_f64() - m; v += d * d }
+        let sd = (v / std.num.max(rows - 1, 1).to_f64()).sqrt() + 1.0e-5
+        for i in 0..rows { out[i * BANDS + b] = ((out[i * BANDS + b].to_f64() - m) / sd).to_f32() }
+    }
+    out
+}
+
+fn Ear.open(g: Gpu, dir: str) -> Ear needs { Metal, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let o = Onnx.open(g, "$dir/encoder.int8.onnx")?
+    let folds: Vec<Fold> = []
+    for i in 0..24u64 {
+        let l = "/layers.$i"
+        let m = "layers.$i"
+        let deep = "$l/conv/depthwise_conv/Conv"
+        // the taps are already centred in the file; the scale is still to be applied
+        let taps = o.wide(o.into(o.into("${deep}_output_0_output_quantized", 0), 1))
+        let scale = o.table(o.into("${deep}_quant_scales_mul:0", 1)).lone
+        for j in 0..taps.len() { taps[j] = taps[j] * scale }
+        folds.push(Fold {
+            n0: o.pair(g, "$m.norm_feed_forward1.weight", "$m.norm_feed_forward1.bias"), up0: o.flat("$l/feed_forward1/linear1", 1024, 4096), down0: o.flat("$l/feed_forward1/linear2", 4096, 1024)
+            n1: o.pair(g, "$m.norm_self_att.weight", "$m.norm_self_att.bias"), q: o.flat("$l/self_attn/linear_q", 1024, 1024), k: o.flat("$l/self_attn/linear_k", 1024, 1024), v: o.flat("$l/self_attn/linear_v", 1024, 1024)
+            far: o.flat("$l/self_attn/linear_pos", 1024, 1024), uv: o.pair(g, "$m.self_attn.pos_bias_u", "$m.self_attn.pos_bias_v"), o: o.flat("$l/self_attn/linear_out", 1024, 1024)
+            n2: o.pair(g, "$m.norm_conv.weight", "$m.norm_conv.bias"), wide: o.dense("$m.conv.pointwise_conv1.weight_quantized", 1024, 2048, true), taps: g.load(taps)
+            shift: g.load(o.wide(o.into("${deep}_output_0_bias_reshape_output", 0))), thin: o.dense("$m.conv.pointwise_conv2.weight_quantized", 1024, 1024, true)
+            n3: o.pair(g, "$m.norm_feed_forward2.weight", "$m.norm_feed_forward2.bias"), up1: o.flat("$l/feed_forward2/linear1", 1024, 4096), down1: o.flat("$l/feed_forward2/linear2", 4096, 1024)
+            last: o.pair(g, "$m.norm_out.weight", "$m.norm_out.bias")
+        })
+    }
+    let c = "pre_encode.conv"
+    let dec = Onnx.open(g, "$dir/decoder.int8.onnx")?
+    let join = Onnx.open(g, "$dir/joiner.int8.onnx")?
+    let tokens = Vec.filled<str>(BLANK + 1, "")
+    for line in std.sys.Fs.read_text("$dir/tokens.txt")?.lines() {
+        let p = line.split(" ")
+        if p.len() == 2 { let id = std.num.parse_u64(p[1]) ?? BLANK; if id < BLANK { tokens[id] = p[0].replace("\u{2581}", " ") } }
+    }
+    Ear {
+        g, folds, c0: g.load(o.wide("$c.0.weight_quantized")), b0: g.load(o.wide("$c.0.bias")), c2: g.load(o.wide("$c.2.weight_quantized")), b2: g.load(o.wide("$c.2.bias"))
+        p3: o.with(g, o.dense("$c.3.weight_quantized", 256, 256, true), "$c.3.bias"), c5: g.load(o.wide("$c.5.weight_quantized")), b5: g.load(o.wide("$c.5.bias"))
+        p6: o.with(g, o.dense("$c.6.weight_quantized", 256, 256, true), "$c.6.bias"), out: o.with(g, o.dense(o.into("/pre_encode/out/MatMul_output_0_output_quantized", 1), 4096, 1024, false), "pre_encode.out.bias")
+        mem: Memory { w0: dec.wide(dec.into("/dec_rnn/lstm/LSTM_output_0", 1)), r0: dec.wide(dec.into("/dec_rnn/lstm/LSTM_output_0", 2)), b0: dec.wide(dec.into("/dec_rnn/lstm/LSTM_output_0", 3)), w1: dec.wide(dec.into("/dec_rnn/lstm/LSTM_1_output_0", 1)), r1: dec.wide(dec.into("/dec_rnn/lstm/LSTM_1_output_0", 2)), b1: dec.wide(dec.into("/dec_rnn/lstm/LSTM_1_output_0", 3)) }
+        ew: join.wide(join.into("/enc/MatMul_output_0_output_quantized", 1)), eb: join.wide("enc.bias"), pw: join.wide(join.into("/pred/MatMul_output_0_output_quantized", 1)), pb: join.wide("pred.bias")
+        jw: join.wide(join.into("/joint_net/joint_net.2/MatMul_output_0_output_quantized", 1)), jb: join.wide("joint_net.2.bias"), tokens, bank: bank(), enc: o, dec
+    }
+}
+
+/// The products of the same rows `x` with each table; `sums` is scratch. Fences before and after.
+fn Work.dense8(w: Work, x: At, sums: At, rows: u64, ds: [Dense8], ys: [At]) needs { Metal } {
+    w.fence()
+    w.run(w.g.p.sums, [x, sums], [ds[0].k.to_i32(), 0, 0, 0, 0, 0, 0, 0], rows, 1, 32)
+    w.fence()
+    for i in 0..ds.len() {
+        let d = ds[i]
+        let p = [rows.to_i32(), d.k.to_i32(), d.n.to_i32(), if d.has { 1 } else { 0 }, d.scale.to_bits().to_i32(), d.zero.to_bits().to_i32()]
+        w.run(if d.across { w.g.p.mul8t } else { w.g.p.mul8 }, [x, d.w, ys[i], d.b, sums], p, (d.n + 31) / 32, (rows + 31) / 32, 32)
+    }
+    w.fence()
+}
+
+fn Work.level(w: Work, x: At, by: At, y: At, rows: u64) needs { Metal } { w.run(w.g.p.level, [x, by, y], [1024, 0, 0, 0, 0, 0, 0, 0], rows, 1, 32) }
+
+fn Work.spread(w: Work, pipe: u64, bufs: [At], n: u64, b: u64, c: u64, d: u64) needs { Metal } { w.run(pipe, bufs, [n.to_i32(), b.to_i32(), c.to_i32(), d.to_i32(), 0, 0, 0, 0], (n + 255) / 256, 1, 256) }
+
+/// x = x + half of what the wide product makes of it.
+fn Work.half_step(w: Work, x: At, a: At, big: At, s: At, n: u64, n0: At, up: Dense8, down: Dense8) needs { Metal } {
+    w.level(x, n0, a, n)
+    w.dense8(a, s, n, [up], [big])
+    w.all(w.g.p.silu8, [big, a], n * 4096)
+    w.dense8(a, s, n, [down], [big])
+    w.all(w.g.p.add_half, [x, big, x], n * 1024)
+    w.fence()
+}
+
+/// What is heard every 80 ms, 1024 numbers each, from the loudness of the bands.
+fn Ear.grasp(e: Ear, bands: [f32]) -> Vec<f32> needs { Metal } {
+    let g = e.g
+    let p = g.p
+    let t0 = bands.len() / BANDS
+    let t1 = (t0 + 1) / 2
+    let t2 = (t1 + 1) / 2
+    let n = (t2 + 1) / 2
+    // sines and cosines of how far apart two moments are
+    let far: Vec<f32> = Vec.with_capacity<f32>((2 * n - 1) * 1024)
+    for i in 0..2 * n - 1 {
+        let d = (n - 1).to_f64() - i.to_f64()
+        for j in 0..512u64 { let a = d * (-TEN_K.ln() * j.to_f64() / 512.0).exp(); far.push(a.sin().to_f32()); far.push(a.cos().to_f32()) }
+    }
+    let pool = Metal.pool()
+    let sound = g.load(bands)
+    let places = g.load(far)
+    let big = g.buffer(std.num.max(t1 * 64 * 256, n * 4096))
+    let mid = g.buffer(std.num.max(t2 * 32 * 256, n * 4096))
+    let near = g.buffer((2 * n - 1) * 512)
+    let s = g.buffer(std.num.max(t2 * 32, 2 * n))
+    let s2 = g.buffer(2 * n)
+    let x = g.buffer(n * 1024)
+    let a = g.buffer(n * 2048)
+    let b = g.buffer(n * 2048)
+    let q = g.buffer(n * 1024)
+    let k = g.buffer(n * 1024)
+    let v = g.buffer(n * 1024)
+    let r = g.buffer((2 * n - 1) * 1024)
+    let w = g.work()
+    w.all(p.thin, [places, near], (2 * n - 1) * 1024)
+    w.spread(p.shrink, [sound, e.c0, e.b0, big], t1 * 64 * 256, t0, 128, 1)
+    w.fence()
+    w.spread(p.shrink, [big, e.c2, e.b2, mid], t2 * 32 * 256, t1, 64, 256)
+    w.fence()
+    w.all(p.thin, [mid, big], t2 * 32 * 256)
+    w.dense8(big, s, t2 * 32, [e.p3], [mid])
+    w.all(p.relu, [mid, mid], t2 * 32 * 256)
+    w.fence()
+    w.spread(p.shrink, [mid, e.c5, e.b5, big], n * 4096, t2, 32, 256)
+    w.fence()
+    w.all(p.thin, [big, mid], n * 4096)
+    w.dense8(mid, s, n * 16, [e.p6], [big])
+    w.all(p.turn16, [big, mid], n * 4096)
+    w.dense8(mid, s, n, [e.out], [x])
+    for f in e.folds {
+        w.half_step(x, a, big, s, n, f.n0, f.up0, f.down0)
+        w.level(x, f.n1, a, n)
+        w.dense8(near, s2, 2 * n - 1, [f.far], [r])
+        w.dense8(a, s, n, [f.q, f.k, f.v], [q, k, v])
+        w.run(p.look, [q, k, v, r, f.uv, b], [n.to_i32(), 0, 0, 0, 0, 0, 0, 0], 2, n, 128)
+        w.dense8(b, s, n, [f.o], [a])
+        w.all(p.add, [x, a, x], n * 1024)
+        w.fence()
+        w.level(x, f.n2, a, n)
+        w.dense8(a, s, n, [f.wide], [b])
+        w.all(p.halve, [b, a], n * 1024)
+        w.fence()
+        w.spread(p.depth9, [a, f.taps, f.shift, b], n * 1024, n, 0, 0)
+        w.dense8(b, s, n, [f.thin], [a])
+        w.all(p.add, [x, a, x], n * 1024)
+        w.fence()
+        w.half_step(x, a, big, s, n, f.n3, f.up1, f.down1)
+        w.run(p.level_out, [x, f.last, x], [1024, 0, 0, 0, 0, 0, 0, 0], n, 1, 32)
+        w.fence()
+    }
+    w.send()
+    w.wait()
+    if Metal.getenv(c"VOCE_PROVA") != 0 { line("scheda ${(w.spent() * 1.0e6).to_u64()} us") }
+    let out = g.get(x, n * 1024)
+    for z in [sound, places, near, s, s2, big, mid, x, a, b, q, k, v, r] { Metal.free(z.b) }
+    Metal.drain(pool)
+    out
+}
+
+/// y = x * w + b, one row.
+fn times(w: [f32], x: [f32], b: [f32]) -> Vec<f32> needs { Metal } {
+    let y = Vec.with_capacity<f32>(b.len())
+    more(mut y, b)
+    Metal.times(101, 112, x.len().to_i32(), b.len().to_i32(), 1.0, w, b.len().to_i32(), x, 1, 1.0, mut y, 1)
+    y
+}
+
+fn squash(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+/// One step of a memory of 640 numbers.
+fn cell(w: [f32], r: [f32], b: [f32], x: [f32], mut h: Vec<f32>, mut c: Vec<f32>) needs { Metal } {
+    let both: Vec<f32> = Vec.with_capacity<f32>(2560)
+    for i in 0..2560u64 { both.push(b[i] + b[2560 + i]) }
+    let y = times(r, h, times(w, x, both))
+    for i in 0..640u64 {
+        c[i] = squash(y[1280 + i]) * c[i] + squash(y[i]) * y[1920 + i].tanh()
+        h[i] = squash(y[640 + i]) * c[i].tanh()
+    }
+}
+
+/// What the guessing part remembers.
+struct Mind { h0: Vec<f32>, c0: Vec<f32>, h1: Vec<f32>, c1: Vec<f32> }
+
+fn Mind.new() -> Mind { Mind { h0: Vec.filled<f32>(640, 0.0), c0: Vec.filled<f32>(640, 0.0), h1: Vec.filled<f32>(640, 0.0), c1: Vec.filled<f32>(640, 0.0) } }
+
+fn Ear.guess(e: Ear, mut m: Mind, id: u64) -> Vec<f32> needs { Metal } {
+    let tab = e.dec.table("prediction.embed.weight_quantized")
+    let scale = e.dec.table("prediction.embed.weight_scale").lone
+    let zero = e.dec.table("prediction.embed.weight_zero_point").lone
+    let x: Vec<f32> = Vec.with_capacity<f32>(640)
+    for v in e.dec.f.bytes(tab.at + id * 640, 640) { x.push((v.to_f32() - zero) * scale) }
+    cell(e.mem.w0, e.mem.r0, e.mem.b0, x, mut m.h0, mut m.c0)
+    cell(e.mem.w1, e.mem.r1, e.mem.b1, m.h0, mut m.h1, mut m.c1)
+    times(e.pw, m.h1, e.pb)
+}
+
+/// A piece of a word and when it was heard, in seconds.
+@derive(Copy)
+struct Heard { id: u64, at: f64 }
+
+/// Walks through what was heard and writes down the pieces of words.
+fn Ear.spell(e: Ear, seen: [f32]) -> Vec<Heard> needs { Metal } {
+    let n = seen.len() / 1024
+    let out: Vec<Heard> = []
+    let m = Mind.new()
+    let next = e.guess(mut m, BLANK)
+    let t: u64 = 0
+    let here: u64 = 0
+    let row = times(e.ew, seen[0..1024], e.eb)
+    while t < n {
+        let z: Vec<f32> = Vec.with_capacity<f32>(640)
+        for i in 0..640u64 { z.push(std.num.max(row[i] + next[i], 0.0)) }
+        let y = times(e.jw, z, e.jb)
+        let best: u64 = 0
+        for i in 1..BLANK + 1 { if y[i] > y[best] { best = i } }
+        let hop: u64 = 0
+        for i in 1..5u64 { if y[BLANK + 1 + i] > y[BLANK + 1 + hop] { hop = i } }
+        if best != BLANK {
+            out.push(Heard { id: best, at: t.to_f64() * 0.08 })
+            next = e.guess(mut m, best)
+            here += 1
+        }
+        if hop == 0 && (best == BLANK || here >= 5) { hop = 1 }
+        if hop > 0 { t += hop; here = 0; if t < n { row = times(e.ew, seen[t * 1024..(t + 1) * 1024], e.eb) } }
+    }
+    out
+}
+
+/// Cuts long speech at the quietest tenth of a second within the last four before the limit, in pieces of 30 s.
+fn cuts(x: [f32]) -> Vec<u64> {
+    let limit: u64 = 30 * 16000
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    while x.len() - at > limit + 8000 {
+        let best = at + limit
+        let low: f64 = 1.0e30
+        let p = at + limit - 64000
+        while p + 1600 <= at + limit {
+            let s: f64 = 0.0
+            for i in p..p + 1600 { s += (x[i] * x[i]).to_f64() }
+            if s < low { low = s; best = p + 800 }
+            p += 160
+        }
+        at = best
+        out.push(at)
+    }
+    out.push(x.len())
+    out
+}
+
+/// The words in a sound at 16 kHz.
+fn Ear.write(e: Ear, x: [f32]) -> str needs { Metal } {
+    let out = ""
+    let c = cuts(x)
+    for i in 0..c.len() - 1 {
+        // less than a tenth of a second holds no word
+        if c[i + 1] - c[i] < 1600 { continue }
+        let part = ""
+        for h in e.spell(e.grasp(hear(x[c[i]..c[i + 1]], e.bank))) { part.push(e.tokens[h.id]) }
+        let clean = part.trim()
+        if !clean.is_empty() { if !out.is_empty() { out.push(" ") }; out.push(clean) }
+    }
+    out
+}

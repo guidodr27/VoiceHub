@@ -1,0 +1,343 @@
+namespace voce
+
+/// Words in the language of the Mac: Italian or English.
+fn tr(it: str, en: str) -> str needs { Metal } { if italian() { it.clone() } else { en.clone() } }
+
+/// The app speaks English. The Italian words stay in the code for whoever wants them: VOICEHUB_LINGUA=it shows them.
+fn italian() -> bool needs { Metal } {
+    let p = Metal.getenv(c"VOICEHUB_LINGUA")
+    if p == 0 { return false }
+    let b: [u8; 1] = [0]
+    let _ = Metal.get_bytes(mut b, p, 1)
+    b[0] == 'i'
+}
+
+/// The colours, the same as the site: night, green and stone.
+const NIGHT: u32 = 0x0e0e0e
+const RAISE: u32 = 0x191a18
+const LIFT: u32 = 0x262823
+const LINE: u32 = 0x34372f
+const STONE: u32 = 0xe9ebe5
+const GREY: u32 = 0xa9ada6
+const DIM: u32 = 0x7f847b
+const GREEN: u32 = 0x4ade6e
+const RED: u32 = 0xff7a6b
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+fn px(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
+
+/// The room a text takes in the app's only typeface, whose signs are all as wide.
+fn span_of(s: str, size: f32) -> f32 { let n: f32 = 0.0; for _c in s.chars() { n += 1.0 }; n * size * 0.6185 }
+
+/// A text on one line, cut with dots when it does not fit in `w`.
+fn fit(s: str, size: f32, w: f32) -> str {
+    let most = (std.num.max(w, 20.0f32) / size / 0.6185).to_u64()
+    if s.len() <= most { return s.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() { n += 1; if n >= most { out.push("…"); return out }; out.push_char(c) }
+    out
+}
+
+fn say(mut v: ui.View<Msg>, key: str, s: str, size: f32, rgb: u32) { let st = v.style(ui.Style { font: mono(size), color: .Some(ink(rgb)) }); v.text(key, s, st) }
+
+/// A small title over a part of the page.
+fn title(mut v: ui.View<Msg>, key: str, s: str) { say(mut v, key, s, 13.0, GREEN); v.describe_heading() }
+
+fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fixed { pt: 1.0 }, px(h)) }
+
+fn ruled(mut v: ui.View<Msg>, key: str) { let st = v.style(ui.Style { bg: .Some(ink(LINE)) }); v.rect(key, ui.Box { h: px(1.0), style: st }); v.decorative() }
+
+/// Green for the one thing to do on a page, dark for the others, bare for the small ones, red for what cannot be undone.
+enum Look { Main, Plain, Bare, Grave }
+
+fn press(mut v: ui.View<Msg>, key: str, label: str, look: Look, on: bool, move msg: Msg) {
+    let (bg, fg, over) = match look { .Main => (GREEN, NIGHT, 0x86efa0u32), .Plain => (LIFT, STONE, 0x34372fu32), .Bare => (NIGHT, GREY, LIFT), .Grave => (RED, NIGHT, 0xff9c90u32) }
+    let id = v.scope_id().child(key)
+    let bare = look is .Bare
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MONO, .Center), bg: .Some(if bare { ui.Color.clear() } else { ink(bg) }), hover_bg: .Some(ink(over)), pressed_bg: .Some(ink(over))
+        color: .Some(ink(fg)), hover_color: .Some(ink(if bare { STONE } else { fg })), pad: ui.Insets.xy(if bare { 10.0 } else { 16.0 }, 9.0), opacity: if on { 1.0 } else { 0.38 }, focus_for: id
+    })
+    if on { v.button_box(key, label, .Hug, px(36.0), st, move msg) } else { let _ = move msg; v.text_box(key, label, .Hug, px(36.0), st); v.describe(ui.DISABLED, "") }
+}
+
+/// A button that is only a sign; `label` is what is read aloud.
+fn sign(mut v: ui.View<Msg>, key: str, symbol: str, label: str, rgb: u32, on: bool, move msg: Msg) { sign_box(mut v, key, symbol, label, rgb, .None, 34.0, 14.0, on, move msg) }
+
+fn sign_box(mut v: ui.View<Msg>, key: str, symbol: str, label: str, rgb: u32, fill: Option<u32>, side: f32, size: f32, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: px(side), h: px(side) }) { mut v =>
+        let id = v.scope_id().child("go")
+        let bg = match fill { .Some(c) => ink(c), .None => ui.Color.clear() }
+        let over = match fill { .Some(c) => ui.Color.mix_srgb(ink(c), ink(STONE), 0.25), .None => ink(LIFT) }
+        let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over), opacity: if on { 1.0 } else { 0.38 }, focus_for: id })
+        if on { v.button_box("go", "", .Fill, .Fill, st, move msg) } else { let _ = move msg; v.rect("go", ui.Box { h: .Fill, style: st }); v.describe(ui.DISABLED, "") }
+        v.describe_label(label)
+        let o = v.style(ui.Style { pad: ui.Insets.all((side - size - 2.0) / 2.0), opacity: if on { 1.0 } else { 0.38 } })
+        v.col("over", ui.Box { style: o, h: .Fill }) { mut v => v.system_symbol("i", symbol, size + 2.0, size, ui.FACE_MEDIUM, .Color { color: ink(rgb) }); v.decorative() }
+    }
+}
+
+fn glyph(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, rgb: u32) { v.system_symbol(key, symbol, size + 2.0, size, ui.FACE_MEDIUM, .Color { color: ink(rgb) }); v.decorative() }
+
+/// A square to tick with its words; the whole line can be pressed.
+fn tick(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let w = span_of(label, 12.5) + 34.0
+    v.stack(key, ui.Box { w: px(w), h: px(36.0) }) { mut v =>
+        let id = v.scope_id().child("go")
+        let st = v.style(ui.Style { font: mono(12.5), color: .Some(ink(if on { STONE } else { GREY })), hover_color: .Some(ink(STONE)), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 26.0, top: 10.0, right: 0.0, bottom: 8.0 }, focus_for: id })
+        v.button_box("go", label, .Fill, .Fill, st, move msg)
+        v.describe_switch(on)
+        let o = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } })
+        v.col("over", ui.Box { style: o, h: .Fill }) { mut v =>
+            let b = v.style(ui.Style { bg: .Some(ink(if on { GREEN } else { NIGHT })), border_w: 1.0, border: .Some(ink(if on { GREEN } else { DIM })), pad: ui.Insets.all(2.0) })
+            v.col("box", ui.Box { w: px(16.0), h: px(16.0), style: b }) { mut v => if on { glyph(mut v, "i", "checkmark", 10.0, NIGHT) } }
+        }
+    }
+}
+
+/// Names on a line to go from one page, or part of it, to another.
+fn tabs(mut v: ui.View<Msg>, key: str, names: [str], at: u64, size: f32, high: f32, pages: bool) {
+    v.row(key, ui.Box { w: .Hug, gap: 24.0 }) { mut v =>
+        for i in 0..names.len() {
+            v.col_ix(i, ui.Box { w: .Hug, h: px(high) }) { mut v =>
+                let id = v.scope_id().child("tab")
+                let none = ui.Color.clear()
+                let st = v.style(ui.Style { font: mono(size), pad: ui.Insets.xy(0.0, (high - 3.0 - size * 1.25) / 2.0), bg: .Some(none), hover_bg: .Some(none), pressed_bg: .Some(none), color: .Some(ink(if i == at { STONE } else { GREY })), hover_color: .Some(ink(STONE)), focus_for: id })
+                v.button_box("tab", names[i], .Hug, px(high - 3.0), st, if pages { Msg.Page { at: i } } else { Msg.Tab { at: i } })
+                v.describe(if i == at { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                let line = v.style(ui.Style { bg: .Some(if i == at { ink(GREEN) } else { none }) })
+                v.rect("line", ui.Box { h: px(3.0), style: line })
+                v.decorative()
+            }
+        }
+    }
+}
+
+/// The drawing of a sound in little squares: green as far as it was heard.
+fn wave(mut v: ui.View<Msg>, key: str, p: str, part: f32, w: f32, h: f32) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let n = p.len()
+        let step = w / std.num.max(n, 1).to_f32()
+        for i in 0..n {
+            let t = std.num.max(3.0f32, (p.byte(i) - 97).to_f32() / 25.0 * h)
+            column(mut c, (i.to_f32() + 0.5) * step, h, t, step * 0.62, if part > 0.0 && (i.to_f32() + 0.5) / n.to_f32() <= part { GREEN } else if part > 0.0 { LINE } else { DIM })
+        }
+    }
+    v.decorative()
+}
+
+fn column(mut c: ui.canvas.Ctx, x: f32, h: f32, tall: f32, w: f32, rgb: u32) {
+    // whole squares only, so that every bar is made of the same ones
+    let t = std.num.max(1.0f32, (tall / 4.0 + 0.5).floor()) * 4.0 - 1.1
+    c.line(ui.canvas.Pt.new(x, (h - t) / 2.0), ui.canvas.Pt.new(x, (h + t) / 2.0), ui.canvas.StrokeStyle { width: w, ink: ink(rgb), dash_period: 4.0, dash_duty: 0.72, caps: ui.CAP_DASH })
+}
+
+/// Bars that follow the voice while one talks, the newest on the right.
+fn meter(mut v: ui.View<Msg>, key: str, past: [f32], w: f32, h: f32) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let step = w / std.num.max(past.len(), 1).to_f32()
+        for i in 0..past.len() { column(mut c, (i.to_f32() + 0.5) * step, h, std.num.max(3.0f32, past[i] * h), step * 0.62, GREEN) }
+    }
+    v.decorative()
+}
+
+/// How far a work is, as a row of small squares.
+fn progress(mut v: ui.View<Msg>, key: str, part: f32, w: f32, words: str) {
+    v.canvas_static(key, ui.Size { w, h: 8.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 8.0, ink: ink(LINE), dash_period: 6.0, dash_duty: 0.66, caps: ui.CAP_DASH }
+        c.line(ui.canvas.Pt.new(0.0, 4.0), ui.canvas.Pt.new(w, 4.0), st)
+        if part > 0.0 { c.line(ui.canvas.Pt.new(0.0, 4.0), ui.canvas.Pt.new((w / 6.0 * part + 0.99).floor() * 6.0, 4.0), ui.canvas.StrokeStyle { ink: ink(GREEN), ..st }) }
+    }
+    v.describe_label(words)
+    v.describe_range(part * 100.0, 0.0, 100.0)
+}
+
+/// A choice. The open one shows its list over the page.
+fn choice(mut v: ui.View<Msg>, id: u64, name: str, items: [str], at: u64, open: bool, w: ui.Sizing, wide: f32) {
+    v.col("list$id", ui.Box { w }) { mut v =>
+        v.stack("top", ui.Box { h: px(36.0) }) { mut v =>
+            let me = v.scope_id().child("go")
+            let st = v.style(ui.Style { font: mono(13.0), bg: .Some(ink(LIFT)), hover_bg: .Some(ink(LINE)), pressed_bg: .Some(ink(LINE)), color: .Some(ink(STONE)), pad: ui.Insets { left: 12.0, top: 9.0, right: 26.0, bottom: 9.0 }, focus_for: me })
+            let now = if at < items.len() { items[at].clone() } else { "" }
+            v.button_box("go", fit(now, 13.0, wide - 40.0), .Fill, .Fill, st, Msg.Menu { id })
+            v.describe_label("$name: $now")
+            let o = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 12.0, right: 10.0, bottom: 0.0 } })
+            v.row("mark", ui.Box { h: .Fill, style: o }) { mut v => v.space(); glyph(mut v, "i", if open { "chevron.up" } else { "chevron.down" }, 10.0, GREEN) }
+        }
+        if open {
+            let m = v.style(ui.Style { bg: .Some(ink(RAISE)), border_w: 1.0, border: .Some(ink(DIM)), pad: ui.Insets.all(4.0), overlay: true, blocks_input: false })
+            v.scroll("items", ui.Box { h: px(std.num.min(items.len().to_f32() * 30.0 + 8.0, 248.0f32)), style: m }) { mut v =>
+                for i in 0..items.len() { v.row_ix(i, ui.Box { h: px(30.0) }) { mut v =>
+                    let st = v.style(ui.Style { font: mono(13.0), bg: .Some(ink(RAISE)), hover_bg: .Some(ink(LINE)), pressed_bg: .Some(ink(LINE)), color: .Some(ink(if i == at { GREEN } else { STONE })), pad: ui.Insets.xy(8.0, 6.0) })
+                    v.button_box("item", fit(items[i], 13.0, wide - 26.0), .Fill, .Fill, st, Msg.Pick { id, at: i })
+                    v.describe(if i == at { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                } }
+            }
+        }
+    }
+}
+
+/// A line to write in.
+fn entry_line(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, id: u64, w: ui.Sizing) {
+    let st = v.style(ui.Style { font: mono(13.0), bg: .Some(ink(NIGHT)), border_w: 1.0, border: .Some(ink(LINE)), pressed_border: .Some(ink(GREEN)), caret_ink: .Some(ink(GREEN)), color: if f.value.is_empty() { .Some(ink(DIM)) } else { .Some(ink(STONE)) }, pad: ui.Insets.xy(10.0, 8.0) })
+    v.text_field(key, hint, f, ui.FieldSpec { w, h: px(34.0), style: st }, |move change| Msg.Typed { id, change })
+}
+
+/// What an empty list says.
+fn nothing(mut v: ui.View<Msg>, symbol: str, words: str) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 0.0 } })
+    v.col("nothing", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: st }) { mut v => glyph(mut v, "i", symbol, 24.0, DIM); say(mut v, "w", words, 13.0, GREY) }
+}
+
+/// Asks before throwing something away.
+fn asking(mut v: ui.View<Msg>, a: Doubt) needs { Metal } {
+    let dark = v.style(ui.Style { bg: .Some(ink(0x000000).with_alpha(0.62)), overlay: true, blocks_input: true })
+    v.col("asking", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dark }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ink(RAISE)), border_w: 1.0, border: .Some(ink(DIM)), pad: ui.Insets.all(22.0), overlay: true })
+        v.col("panel", ui.Box { w: px(430.0), h: .Hug, gap: 12.0, style: st }) { mut v =>
+            say(mut v, "t", a.title, 15.0, STONE)
+            say(mut v, "d", a.detail, 12.5, GREY)
+            gap(mut v, "g", 4.0)
+            v.row("b", ui.Box { gap: 10.0 }) { mut v => v.space(); press(mut v, "no", tr("Annulla", "Cancel"), .Plain, true, Msg.No); press(mut v, "yes", a.yes, .Grave, true, Msg.Yes) }
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.No)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Yes)
+}
+
+/// How many bars a drawn sound has.
+const BARS: u64 = 52
+
+/// How loud a sound is along its length, as letters from a (silence) to z.
+fn peaks(x: [f32]) -> str {
+    let v: Vec<u8> = []
+    if x.is_empty() { return "" }
+    let top: f32 = 0.02
+    for s in x { top = std.num.max(top, s.abs()) }
+    for b in 0..BARS {
+        let m: f32 = 0.0
+        let i = b * x.len() / BARS
+        let to = (b + 1) * x.len() / BARS
+        while i < to { m = std.num.max(m, x[i].abs()); i += 7 }
+        v.push(97 + (m / top * 25.0).to_u8())
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+/// A size as people read it.
+fn weight_of(bytes: u64) -> str needs { Metal } {
+    let c = if italian() { "," } else { "." }
+    if bytes >= 1000000000 { let t = (bytes + 50000000) / 100000000; "${t / 10}$c${t % 10} GB" } else { "${(bytes + 500000) / 1000000} MB" }
+}
+
+// What follows is made of the system's own controls: the small sign that floats over other apps, and the sheets to write on.
+
+fn color(name: std.ffi.CStr) -> u64 needs { Metal } { Metal.m0(cls(c"NSColor"), sel(name)) }
+
+/// One of our colours as the system wants it.
+fn paint(rgb: u32) -> u64 needs { Metal } { Metal.four(cls(c"NSColor"), sel(c"colorWithSRGBRed:green:blue:alpha:"), (rgb >> 16 & 255).to_f64() / 255.0, (rgb >> 8 & 255).to_f64() / 255.0, (rgb & 255).to_f64() / 255.0, 1.0) }
+
+fn slab(parent: u64, r: Rect, stick: u64, round: f64, fill: u64) -> u64 needs { Metal } {
+    let b = Metal.m0(Metal.m0(cls(c"NSBox"), sel(c"alloc")), sel(c"init"))
+    let _ = Metal.m1(b, sel(c"setBoxType:"), 4)
+    let _ = Metal.m1(b, sel(c"setTitlePosition:"), 0)
+    let _ = Metal.real(b, sel(c"setCornerRadius:"), round)
+    let _ = Metal.real(b, sel(c"setBorderWidth:"), 0.0)
+    let _ = Metal.m1(b, sel(c"setFillColor:"), fill)
+    put(parent, b, r, stick)
+    b
+}
+
+fn symbol(name: str, size: f64) -> u64 needs { Metal } {
+    let i = Metal.m2(cls(c"NSImage"), sel(c"imageWithSystemSymbolName:accessibilityDescription:"), tx(name), 0)
+    Metal.m1(i, sel(c"imageWithSymbolConfiguration:"), Metal.two(cls(c"NSImageSymbolConfiguration"), sel(c"configurationWithPointSize:weight:"), size, 0.0))
+}
+
+fn picture(image: u64, tint: u64) -> u64 needs { Metal } {
+    let v = Metal.m1(cls(c"NSImageView"), sel(c"imageViewWithImage:"), image)
+    let _ = Metal.m1(v, sel(c"setContentTintColor:"), tint)
+    let _ = Metal.m1(v, sel(c"setAccessibilityElement:"), 0)
+    v
+}
+
+fn plate(w: f64, h: f64) -> u64 needs { Metal } { Metal.framed(Metal.m0(cls(c"NSView"), sel(c"alloc")), sel(c"initWithFrame:"), Rect { x: 0.0, y: 0.0, w, h }) }
+
+fn hide(o: u64, yes: bool) needs { Metal } { let _ = Metal.m1(o, sel(c"setHidden:"), if yes { 1 } else { 0 }) }
+
+/// The bars of the floating sign.
+struct Meter { bars: Vec<u64>, past: Vec<f64>, h: f64, step: f64 }
+
+fn Meter.open(parent: u64, n: u64, r: Rect) -> Meter needs { Metal } {
+    let step = r.w / n.to_f64()
+    let m = Meter { bars: [], past: Vec.filled<f64>(n, 0.0), h: r.h, step }
+    let v = plate(r.w, r.h)
+    put(parent, v, r, 0)
+    for i in 0..n { m.bars.push(slab(v, Rect { x: i.to_f64() * step, y: r.h / 2.0 - 1.5, w: step * 0.6, h: 3.0 }, 0, 0.0, paint(GREEN))) }
+    m
+}
+
+/// The newest loudness comes in on the right.
+fn Meter.push(mut m: Meter, level: f64) needs { Metal } {
+    let n = m.bars.len()
+    for i in 0..n - 1 { m.past[i] = m.past[i + 1] }
+    m.past[n - 1] = level
+    for i in 0..n {
+        let t = std.num.max(3.0, m.past[i] * m.h)
+        let _ = Metal.framed(m.bars[i], sel(c"setFrame:"), Rect { x: i.to_f64() * m.step, y: (m.h - t) / 2.0, w: m.step * 0.6, h: t })
+    }
+}
+
+fn Meter.show(mut m: Meter, on: bool) needs { Metal } { if !on { for i in 0..m.past.len() { m.past[i] = 0.0 } }; for b in m.bars { hide(b, !on) } }
+
+/// A sheet to write on, the system's own: undo, corrections and accents work as in every app. It lies over a place left free in the page.
+@derive(Copy)
+struct Paper { box: u64, text: u64 }
+
+fn Paper.open(all: u64, size: f64, label: str) -> Paper needs { Metal } {
+    let sheet = Metal.m0(cls(c"NSTextView"), sel(c"scrollableTextView"))
+    let _ = Metal.m1(sheet, sel(c"setBorderType:"), 0)
+    let _ = Metal.m1(sheet, sel(c"setDrawsBackground:"), 0)
+    let _ = Metal.m1(sheet, sel(c"setAutohidesScrollers:"), 1)
+    let text = Metal.m0(sheet, sel(c"documentView"))
+    let _ = Metal.m1(text, sel(c"setDrawsBackground:"), 0)
+    let _ = Metal.m1(text, sel(c"setRichText:"), 0)
+    let _ = Metal.m1(text, sel(c"setAllowsUndo:"), 1)
+    let _ = Metal.m1(text, sel(c"setAutomaticQuoteSubstitutionEnabled:"), 0)
+    let _ = Metal.m1(text, sel(c"setAutomaticDashSubstitutionEnabled:"), 0)
+    let _ = Metal.m1(text, sel(c"setAutomaticTextReplacementEnabled:"), 0)
+    let _ = Metal.m1(text, sel(c"setFont:"), Metal.two(cls(c"NSFont"), sel(c"monospacedSystemFontOfSize:weight:"), size, 0.0))
+    let _ = Metal.m1(text, sel(c"setTextColor:"), paint(STONE))
+    let _ = Metal.m1(text, sel(c"setInsertionPointColor:"), paint(GREEN))
+    // some air between the lines
+    let air = Metal.m0(Metal.m0(cls(c"NSMutableParagraphStyle"), sel(c"alloc")), sel(c"init"))
+    let _ = Metal.real(air, sel(c"setLineSpacing:"), 5.0)
+    let _ = Metal.m1(text, sel(c"setDefaultParagraphStyle:"), air)
+    let kind = Metal.m0(Metal.m0(text, sel(c"typingAttributes")), sel(c"mutableCopy"))
+    let _ = Metal.m2(kind, sel(c"setObject:forKey:"), air, tx("NSParagraphStyle"))
+    let _ = Metal.m1(text, sel(c"setTypingAttributes:"), kind)
+    let _ = Metal.pair(text, sel(c"setTextContainerInset:"), Pair { x: 9.0, y: 12.0 })
+    let _ = Metal.m1(text, sel(c"setAccessibilityLabel:"), tx(label))
+    hide(sheet, true)
+    let _ = Metal.m1(all, sel(c"addSubview:"), sheet)
+    Paper { box: sheet, text }
+}
+
+/// Puts the sheet in its place, counted from the top left of the window `high` tall; away when the page does not show it.
+fn Paper.lay(p: Paper, on: bool, x: f32, y: f32, w: f32, h: f32, high: f64) needs { Metal } {
+    let was = Metal.m0(p.box, sel(c"isHidden")) & 255 != 0
+    if was == on { hide(p.box, !on) }
+    if !on { return }
+    let r = Rect { x: x.to_f64(), y: high - y.to_f64() - h.to_f64(), w: w.to_f64(), h: h.to_f64() }
+    let f = Metal.frame(p.box, sel(c"frame"))
+    if f.x != r.x || f.y != r.y || f.w != r.w || f.h != r.h { let _ = Metal.framed(p.box, sel(c"setFrame:"), r) }
+}
+
+fn Paper.words(p: Paper) -> str needs { Metal } { if p.text == 0 { "" } else { from_ns(Metal.m0(p.text, sel(c"string"))) } }
+
+fn Paper.write(p: Paper, s: str) needs { Metal } { if p.text != 0 { let _ = Metal.m1(p.text, sel(c"setString:"), tx(s)) } }
+
+fn Paper.is_empty(p: Paper) -> bool needs { Metal } { p.text == 0 || Metal.m0(Metal.m0(p.text, sel(c"string")), sel(c"length")) == 0 }

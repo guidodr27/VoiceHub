@@ -1,0 +1,273 @@
+namespace voce
+
+const NEVER: u64 = std.u64.MAX
+
+/// How far the current phrase is, and the turn that may go on: raising it stops the window's work.
+struct Watch { turn: std.sync.Atomic<u64>, made: std.sync.Atomic<u64>, hoped: std.sync.Atomic<u64> }
+
+fn Watch.new() -> Watch { Watch { turn: std.sync.Atomic.new(0), made: std.sync.Atomic.new(0), hoped: std.sync.Atomic.new(1) } }
+
+fn Watch.stopped(w: Watch, mine: u64) -> bool { mine != NEVER && w.turn.load(.Acquire) != mine }
+
+/// Something to say. `how` is a direction in English for the voice; with `to` the sound goes there and not in the history.
+/// `own` is the file of a ready voice of Kokoro, "" for VoxCPM2. `turn` is NEVER for requests from scripts, which the window's Stop does not touch.
+struct Job { text: str, own: str, voice: str, wav: Vec<u8>, script: str, steps: u64, cfg: f32, seed: u64, turn: u64, lines: bool, how: str, to: str }
+
+/// A finished recording kept in the history.
+struct Row { id: str, text: str, voice: str, secs: f64, seed: u64, peaks: str }
+
+/// What the worker tells the window.
+struct Board { rows: Vec<Row>, fresh: bool, ready: bool, waiting: u64, now: str, note: str, come: Vec<Trial>, sorry: str }
+
+enum Reply { Sound { wav: Vec<u8> }, Refused { why: str } }
+
+/// Silence, then words.
+struct Part { quiet: u64, words: str }
+
+/// "[pause 300ms]" and "[pause 1.5s]" in milliseconds; None for anything else.
+fn pause_of(tag: str) -> Option<u64> {
+    let t = tag.trim()
+    if !t.starts_with("pause") { return .None }
+    let n = t[5..t.len()].trim().clone()
+    let k: f64 = 1.0
+    if n.ends_with("ms") { n = n[0..n.len() - 2].trim().clone() } else if n.ends_with("s") { n = n[0..n.len() - 1].trim().clone(); k = 1000.0 }
+    let v = std.num.parse_f64(n) ?? -1.0
+    if v < 0.0 || v * k > 60000.0 { return .None }
+    .Some((v * k).to_u64())
+}
+
+/// Where to cut a long stretch: after the last sentence that fits, or the last word.
+fn cut_at(t: str, most: u64) -> u64 {
+    let b = std.bytes.of_str(t)
+    let word: u64 = 0
+    let end: u64 = 0
+    for i in 0..std.num.min(most, b.len() - 1) {
+        if b[i + 1] == ' ' { word = i + 1; if b[i] == '.' || b[i] == '?' || b[i] == '!' { end = i + 1 } }
+    }
+    if end > 0 { end } else if word > 0 { word } else { t.len() }
+}
+
+/// Splits a text at its pauses. With `lines` a new line is a short breath, otherwise only a space.
+fn plan(text: str, lines: bool) -> Vec<Part> {
+    let rest = text.replace("\r", "").replace("\n", if lines { "[pause 350ms]" } else { " " })
+    let out: Vec<Part> = []
+    let quiet: u64 = 0
+    let said = ""
+    while true {
+        let a = rest.find("[") ?? rest.len()
+        let b = rest.find("]") ?? rest.len()
+        let gap: Option<u64> = .None
+        if a < b && b < rest.len() { gap = pause_of(rest[a + 1..b]) }
+        let last = a >= rest.len()
+        // a bracket that is no pause is read like the rest
+        let to = if last { rest.len() } else if gap.is_some() { a } else { a + 1 }
+        said.push(rest[0..to])
+        if gap.is_some() || last {
+            let words = tidy(said).trim().clone()
+            while !words.is_empty() {
+                let k = if words.len() > 400 { cut_at(words, 400) } else { words.len() }
+                out.push(Part { quiet, words: words[0..k].clone() })
+                words = words[k..words.len()].trim().clone()
+                quiet = 220
+            }
+            if !tidy(said).trim().is_empty() { quiet = 0 }
+            said = ""
+        }
+        if last { break }
+        quiet += gap ?? 0
+        rest = rest[if gap.is_some() { b + 1 } else { a + 1 }..rest.len()].clone()
+    }
+    if quiet > 0 { out.push(Part { quiet, words: "" }) }
+    out
+}
+
+/// Takes the empty edges off a phrase: 50 ms stay before it and 150 ms after.
+fn trimmed(x: Vec<f32>) -> Vec<f32> {
+    let from = x.len()
+    let to: u64 = 0
+    for i in 0..x.len() { if x[i].abs() > 0.00316 { if from > i { from = i }; to = i } }
+    if from >= to { return x.clone() }
+    let a = if from > 2400 { from - 2400 } else { 0 }
+    x.slice(a, std.num.min(x.len(), to + 7200))
+}
+
+/// The engine with what stays ready between one request and the next.
+struct Desk { e: Engine, flow: Flow, steps: u64, voice: Voice, wav: Vec<u8>, script: str }
+
+fn Desk.open(dir: str) -> Desk needs { Metal, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let e = Engine.open(dir)?
+    let flow = e.m.flow(16)
+    Desk { e, flow, steps: 16, voice: Voice { right: [], left: [], text: "" }, wav: [], script: "" }
+}
+
+/// Gets the voice and the number of steps ready, if they changed.
+fn Desk.set(mut d: Desk, steps: u64, wav: Vec<u8>, script: str) needs { Metal } fails { std.Malformed } {
+    if steps != d.steps {
+        Metal.free(d.flow.t.b)
+        d.flow = d.e.m.flow(steps)
+        d.steps = steps
+    }
+    if wav == d.wav && script == d.script { return }
+    d.voice = if wav.is_empty() { Voice { right: [], left: [], text: "" } } else { d.e.listen(wav, script)? }
+    d.wav = wav.clone()
+    d.script = script.clone()
+}
+
+/// The whole text with its pauses, at 48 kHz.
+fn Desk.read(mut d: Desk, j: Job, w: Watch) -> Vec<f32> needs { Metal, std.sys.Clock } fails { std.Malformed } {
+    d.set(j.steps, j.wav, j.script)?
+    let parts = plan(j.text, j.lines)
+    let hoped: u64 = 0
+    for p in parts { hoped += d.e.words.cut(p.words).len() * 5 / 4 + 2 }
+    w.made.store(0, .Release)
+    w.hoped.store(hoped, .Release)
+    let out: Vec<f32> = []
+    for p in parts {
+        if w.stopped(j.turn) { return [] }
+        let gap = p.quiet * 48
+        // the edges left on the phrases already are part of the pause
+        if !out.is_empty() { gap = if gap > 9600 { gap - 9600 } else { 0 } }
+        for _i in 0..gap { out.push(0.0) }
+        if p.words.is_empty() { continue }
+        let t = d.e.say(d.flow, d.voice, if j.how.is_empty() { p.words.clone() } else { "(${j.how})${p.words}" }, j.seed, j.cfg, [], w, j.turn)?
+        out.append_copy(trimmed(t.x))
+    }
+    out
+}
+
+/// One channel, 16 bits: what every player and the video scripts read.
+fn wav16(x: [f32], rate: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(x.len() * 2 + 64)
+    b.push_str("RIFF"); b.push_u32_le((x.len() * 2 + 36).to_u32()); b.push_str("WAVEfmt "); b.push_u32_le(16)
+    b.push_u16_le(1); b.push_u16_le(1); b.push_u32_le(rate.to_u32()); b.push_u32_le((rate * 2).to_u32()); b.push_u16_le(2); b.push_u16_le(16)
+    b.push_str("data"); b.push_u32_le((x.len() * 2).to_u32())
+    for v in x { b.push_u16_le((std.num.min(std.num.max(v, -1.0), 1.0) * 32767.0).to_i32().to_i16().to_u16()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", " ") }
+
+/// Keeps a recording and its description side by side.
+fn keep_row(home: str, r: Row, wav: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$home/audio/${r.id}.wav", wav)?
+    let note = "{\"text\":\"${quoted(r.text)}\",\"voice\":\"${quoted(r.voice)}\",\"secs\":${r.secs},\"seed\":${r.seed},\"peaks\":\"${r.peaks}\"}"
+    std.sys.Fs.write_atomic("$home/audio/${r.id}.json", std.bytes.of_str(note))?
+}
+
+/// The last recordings, newest first.
+fn old_rows(home: str) -> Vec<Row> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    for f in std.sys.Fs.list("$home/audio") ?? [] { if f.name.ends_with(".json") { ids.push(f.name[0..f.name.len() - 5].clone()) } }
+    ids.sort()
+    let out: Vec<Row> = []
+    let i = ids.len()
+    while i > 0 && out.len() < 60 {
+        i -= 1
+        let id = ids[i].clone()
+        if !(std.sys.Fs.exists("$home/audio/$id.wav") ?? false) { continue }
+        let raw = std.sys.Fs.read("$home/audio/$id.json") ?? []
+        try {
+            let q = std.json.Value.parse_bytes(raw)?
+            let p = text_of(q, "peaks")
+            if p.len() != BARS { p = peaks(resample(read_wav(std.sys.Fs.read("$home/audio/$id.wav") ?? [])?, 16000)) }
+            out.push(Row { peaks: p, id, text: text_of(q, "text"), voice: text_of(q, "voice"), secs: number_of(q, "secs", 0.0), seed: number_of(q, "seed", 0.0).to_u64() })
+        } catch { std.json.Bad { .. } => continue, std.Malformed { .. } => continue }
+    }
+    out
+}
+
+/// A name that sorts by time.
+fn stamp() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let when = try { std.time.format_civil(std.time.local(t)?, "%Y-%m-%d %H.%M.%S") } catch { std.sys.IoError { .. } => "audio" }
+    "$when ${std.time.wall_ns() / 1000000 % 1000}"
+}
+
+/// Kokoro with the sounds of English and the voice in use.
+struct Quick { e: Kokoro, sounds: Sounds, voice: Vec<f32>, from: str }
+
+/// Signs in portions Kokoro can take at once, cut where there is a space.
+fn portions(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let n: u64 = 0
+    for w in s.split(" ") {
+        let k: u64 = 1
+        for _c in w.chars() { k += 1 }
+        if n + k > 480 && n > 0 { out.push(now.clone()); now = ""; n = 0 }
+        if n > 0 { now.push(" ") }
+        now.push(w)
+        n += k
+    }
+    if n > 1 { out.push(now) }
+    out
+}
+
+/// The whole text in a ready voice, at 48 kHz.
+fn Quick.read(mut q: Quick, j: Job, w: Watch) -> Vec<f32> needs { Metal, std.sys.Clock } fails { std.Malformed } {
+    if q.from != j.own { q.voice = read_voice(j.own)?; q.from = j.own.clone() }
+    let parts = plan(j.text, j.lines)
+    w.made.store(0, .Release)
+    w.hoped.store(parts.len(), .Release)
+    let out: Vec<f32> = []
+    for p in parts {
+        if w.stopped(j.turn) { return [] }
+        let gap = p.quiet * 48
+        if !out.is_empty() { gap = if gap > 9600 { gap - 9600 } else { 0 } }
+        for _i in 0..gap { out.push(0.0) }
+        for signs in portions(q.sounds.signs(p.words)?) { out.append_copy(trimmed(resample(Sound { rate: 24000, x: q.e.say(signs, q.voice, 1.0) }, 48000))) }
+        let _ = w.made.fetch_add(1, .AcqRel)
+    }
+    out
+}
+
+/// The engines that are open. Each one opens the first time it is needed.
+struct Rack { home: str, res: str, desk: Vec<Desk>, quick: Vec<Quick> }
+
+/// Gives back what is missing, "" when the engine is ready.
+fn Rack.ready(mut b: Rack, light: bool) -> str needs { Metal, std.sys.Fs } {
+    if light && b.quick.is_empty() {
+        try { b.quick.push(Quick { e: Kokoro.open(Gpu.open()?, "${b.home}/kokoro/modello.safetensors")?, sounds: Sounds.open("${b.res}/kokoro")?, voice: [], from: "" }) } catch { _ => { return tr("Kokoro non c'è o è rovinato: riscaricalo dalla pagina Modelli.", "Kokoro is missing or damaged: download it again from Models.") } }
+    }
+    if !light && b.desk.is_empty() {
+        try { b.desk.push(Desk.open("${b.home}/modello")?) } catch { _ => { return tr("VoxCPM2 non c'è o è rovinato: riscaricalo dalla pagina Modelli.", "VoxCPM2 is missing or damaged: download it again from Models.") } }
+    }
+    ""
+}
+
+/// The one worker: does the jobs in order.
+fn labour(home: str, res: str, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, board: std.sync.Mutex<Board>, w: Watch) needs { Metal, std.sys.Fs, std.sys.Clock } {
+    let b = Rack { home: home.clone(), res: res.clone(), desk: [], quick: [] }
+    if size_of("$home/modello/model.safetensors") > 0 { let _ = b.ready(false) }
+    board.with { mut q => q.ready = true }
+    while true {
+        let j = try { jobs.recv()? } catch { std.sync.ChannelClosed => { return } }
+        let mine = j.turn != NEVER
+        let light = !j.own.is_empty()
+        let why = ""
+        let x: Vec<f32> = []
+        if !w.stopped(j.turn) {
+            board.with { mut q => q.now = j.text.clone() }
+            let pool = Metal.pool()
+            why = b.ready(light)
+            if why.is_empty() { try { x = if light { b.quick[0].read(j, w)? } else { b.desk[0].read(j, w)? } } catch { std.Malformed { .. } => { why = tr("La voce di riferimento non si legge, o il testo è troppo lungo.", "The reference voice cannot be read, or the text is too long.") } } }
+            Metal.drain(pool)
+        }
+        let gone = w.stopped(j.turn)
+        if why.is_empty() && !gone && x.is_empty() { why = tr("Non c'è niente da dire.", "There is nothing to say.") }
+        // voices born from a description may come out faint
+        if !j.how.is_empty() { x = evened(x, 0.7) }
+        let wav = wav16(x, 48000)
+        if mine && !j.to.is_empty() {
+            if why.is_empty() && !gone { try { std.sys.Fs.write_atomic(j.to, wav)?; let p = peaks(x); board.with { mut q => q.come.push(Trial { path: j.to.clone(), peaks: p.clone(), secs: x.len().to_f64() / 48000.0 }) } } catch { std.sys.IoError { .. } => { why = tr("Non riesco a salvare l'audio: controlla lo spazio sul disco.", "Cannot save the sound: check the disk space.") } } }
+        } else if mine && why.is_empty() && !gone {
+            let r = Row { id: stamp(), text: j.text.clone(), voice: j.voice.clone(), secs: x.len().to_f64() / 48000.0, seed: j.seed, peaks: peaks(x) }
+            try {
+                keep_row(home, r, wav)?
+                board.with { mut q => let all: Vec<Row> = [r.clone()]; all.append_cloned(q.rows); q.rows = all; q.fresh = true }
+            } catch { std.sys.IoError { .. } => { why = tr("Non riesco a salvare l'audio: controlla lo spazio sul disco.", "Cannot save the sound: check the disk space.") } }
+        }
+        board.with { mut q => { q.now = ""; if mine { q.waiting = if q.waiting > 0 { q.waiting - 1 } else { 0 }; if !gone { if j.to.is_empty() { q.note = why.clone() } else { q.sorry = why.clone() } } } } }
+        if !mine { let _ = replies.send(if why.is_empty() { .Sound { wav } } else { .Refused { why } }) }
+    }
+}

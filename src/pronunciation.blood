@@ -1,0 +1,615 @@
+namespace voce
+
+/// How English words sound: two dictionaries of misaki, its rules for the words around them, and for unknown words what similar spellings suggest.
+struct Sounds { gold: Map<str, str>, silver: Map<str, str>, spell: Vec<u8>, says: Vec<u32>, tagger: u64, scheme: u64 }
+
+/// What follows a word: whether it starts with a vowel (nothing before a pause or the end), and whether it is "to".
+struct Next { vowel: Option<bool>, to: bool }
+
+const SHARP: u32 = 0x2C8
+const SOFT: u32 = 0x2CC
+
+fn runes(s: str) -> Vec<u32> { let o: Vec<u32> = []; for c in s.chars() { let u: u32 = c; o.push(u) }; o }
+
+fn written(v: [u32]) -> str { let s = ""; for c in v { s.push_char(std.text.Char(c)) }; s }
+
+fn is_in(c: u32, set: str) -> bool { for d in set.chars() { let u: u32 = d; if u == c { return true } }; false }
+
+fn is_vowel(c: u32) -> bool { is_in(c, "AIOQWYaiuæɑɒɔəɛɜɪʊʌᵻ") }
+
+fn is_stop(c: u32) -> bool { is_in(c, ";:,.!?—…") }
+
+fn is_cap(b: u8) -> bool { b >= 65 && b <= 90 }
+
+fn is_small(b: u8) -> bool { b >= 97 && b <= 122 }
+
+fn is_num(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn small(s: str) -> str { let v = std.bytes.of_str(s); for i in 0..v.len() { if is_cap(v[i]) { v[i] = v[i] + 32 } }; std.text.from_utf8_lossy(v) }
+
+fn large(s: str) -> str { let v = std.bytes.of_str(s); for i in 0..v.len() { if is_small(v[i]) { v[i] = v[i] - 32 } }; std.text.from_utf8_lossy(v) }
+
+/// First letter large, the others small.
+fn proper(s: str) -> str { let v = std.bytes.of_str(small(s)); if !v.is_empty() && is_small(v[0]) { v[0] = v[0] - 32 }; std.text.from_utf8_lossy(v) }
+
+fn all_letters(s: str) -> bool { for i in 0..s.len() { if !is_cap(s.byte(i)) && !is_small(s.byte(i)) { return false } }; !s.is_empty() }
+
+fn all_digits(s: str) -> bool { for i in 0..s.len() { if !is_num(s.byte(i)) { return false } }; !s.is_empty() }
+
+fn read_sounds(path: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let m: Map<str, str> = Map.new()
+    match std.json.Value.parse_bytes(std.sys.Fs.read(path)?)? {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if values[i].as_str() is .Some(s) { m.insert(keys[i].clone(), s) } else {
+                // several ways, by the part the word plays
+                let s = "{"
+                for tag in ["DEFAULT", "NOUN", "VERB", "ADJ", "ADV", "None", "VBD", "VBN", "VBP", "DT"] { if values[i].get_view(tag) is .Some(v) { s.push(tag); s.push("="); s.push(v.as_str() ?? ""); s.push(";") } }
+                m.insert(keys[i].clone(), s)
+            }
+        }
+        _ => {}
+    }
+    m
+}
+
+fn Sounds.open(dir: str) -> Sounds needs { Metal, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let scheme = Metal.keep(ns("LexicalClass")?)
+    let list = Metal.m1(Metal.class_of(c"NSArray"), sel(c"arrayWithObject:"), scheme)
+    let tagger = Metal.m2(Metal.m0(Metal.class_of(c"NSLinguisticTagger"), sel(c"alloc")), sel(c"initWithTagSchemes:options:"), list, 0)
+    Sounds { gold: read_sounds("$dir/us_gold.json")?, silver: read_sounds("$dir/us_silver.json")?, spell: [], says: [], tagger, scheme }
+}
+
+fn seek_word(m: Map<str, str>, w: str) -> Option<str> {
+    if m.lookup(w) is .Some(s) { return .Some(s) }
+    if w.len() < 2 { return .None }
+    if w == proper(w) { return m.lookup(small(w)) }
+    if w == small(w) { return m.lookup(proper(w)) }
+    .None
+}
+
+fn has(v: [u32], c: u32) -> bool { for x in v { if x == c { return true } }; false }
+
+/// Puts the mark right before the first vowel after it.
+fn seated(v: [u32], mark: u32) -> Vec<u32> { let o: Vec<u32> = []; let done = false; for c in v { if !done && is_vowel(c) { o.push(mark); done = true }; o.push(c) }; o }
+
+fn pressed(v: [u32], stress: Option<f64>) -> Vec<u32> {
+    let s = stress ?? 100.0
+    let keep = v.to_vec()
+    if stress.is_none() { return keep }
+    let marked = has(v, SHARP) || has(v, SOFT)
+    let o: Vec<u32> = []
+    if s < -1.0 { for c in v { if c != SHARP && c != SOFT { o.push(c) } }; return o }
+    if s == -1.0 || ((s == 0.0 || s == -0.5) && has(v, SHARP)) { for c in v { if c == SHARP { o.push(SOFT) } else if c != SOFT { o.push(c) } }; return o }
+    if (s == 0.0 || s == 0.5 || s == 1.0) && !marked { return seated(v, SOFT) }
+    if s >= 1.0 && !has(v, SHARP) && has(v, SOFT) { for c in v { o.push(if c == SOFT { SHARP } else { c }) }; return o }
+    if s > 1.0 && !marked { return seated(v, SHARP) }
+    keep
+}
+
+fn parent(tag: str) -> str { if tag.starts_with("VB") { "VERB" } else if tag.starts_with("NN") { "NOUN" } else if tag.starts_with("RB") { "ADV" } else if tag.starts_with("JJ") { "ADJ" } else { tag.clone() } }
+
+fn way(s: str, tag: str) -> Option<str> { let t = s[1..s.len()].clone(); for p in t.split(";") { if p.starts_with("$tag=") { return .Some(p[tag.len() + 1..p.len()].clone()) } }; .None }
+
+/// One letter after the other.
+fn Sounds.letters(m: Sounds, w: str) -> Option<Vec<u32>> {
+    let o: Vec<u32> = []
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if !is_cap(c) && !is_small(c) { continue }
+        if m.gold.lookup(large(w[i..i + 1])) is .Some(s) { o.append_copy(runes(s)) } else { return .None }
+    }
+    if o.is_empty() { return .None }
+    let p = pressed(o, .Some(0.0))
+    let last: u64 = 0
+    for i in 0..p.len() { if p[i] == SOFT { last = i + 1 } }
+    if last > 0 { p[last - 1] = SHARP }
+    .Some(p)
+}
+
+fn is_sign(w: str) -> bool { w == "%" || w == "&" || w == "+" || w == "@" }
+
+fn Sounds.known(m: Sounds, w: str) -> bool {
+    if seek_word(m.gold, w).is_some() || is_sign(w) || seek_word(m.silver, w).is_some() { return true }
+    if !all_letters(w) { return false }
+    if w.len() == 1 { return true }
+    if w == large(w) && seek_word(m.gold, small(w)).is_some() { return true }
+    w[1..w.len()] == large(w[1..w.len()])
+}
+
+fn Sounds.look(m: Sounds, word: str, tag: str, stress: Option<f64>, next: Next) -> Option<Vec<u32>> {
+    let w = word.clone()
+    let name = false
+    if w == large(w) && seek_word(m.gold, w).is_none() { w = small(w); name = tag == "NNP" }
+    let s = seek_word(m.gold, w)
+    if s.is_none() && !name { s = seek_word(m.silver, w) }
+    let t = s ?? ""
+    if t.starts_with("{") {
+        let best: Option<str> = .None
+        if next.vowel.is_none() { best = way(t, "None") }
+        if best.is_none() { best = way(t, tag) }
+        if best.is_none() { best = way(t, parent(tag)) }
+        t = best ?? (way(t, "DEFAULT") ?? "")
+    }
+    let v = runes(t)
+    if v.is_empty() || (name && !has(v, SHARP)) { if m.letters(w) is .Some(p) { return .Some(p) } }
+    if v.is_empty() { return .None }
+    .Some(pressed(v, stress))
+}
+
+fn plus(v: [u32], end: str) -> Option<Vec<u32>> { let o = v.to_vec(); o.append_copy(runes(end)); .Some(o) }
+
+const TAUS: str = "AIOWYiuæɑəɛɪɹʊʌ"
+
+fn with_s(v: [u32]) -> Option<Vec<u32>> { if v.is_empty() { return .None }; let l = v[v.len() - 1]; plus(v, if is_in(l, "ptkfθ") { "s" } else if is_in(l, "szʃʒʧʤ") { "ᵻz" } else { "z" }) }
+
+fn with_ed(v: [u32]) -> Option<Vec<u32>> {
+    if v.is_empty() { return .None }
+    let n = v.len()
+    let l = v[n - 1]
+    if is_in(l, "pkfθʃsʧ") { return plus(v, "t") }
+    if l == 100 { return plus(v, "ᵻd") }
+    if l != 116 { return plus(v, "d") }
+    if n < 2 { return plus(v, "ɪd") }
+    if is_in(v[n - 2], TAUS) { return plus(v[0..n - 1], "ɾᵻd") }
+    plus(v, "ᵻd")
+}
+
+fn with_ing(v: [u32]) -> Option<Vec<u32>> { if v.is_empty() { return .None }; let n = v.len(); if n > 1 && v[n - 1] == 116 && is_in(v[n - 2], TAUS) { return plus(v[0..n - 1], "ɾɪŋ") }; plus(v, "ɪŋ") }
+
+/// A word whose stem is known: plural, past, or going on.
+fn Sounds.grown(m: Sounds, w: str, tag: str, stress: Option<f64>, next: Next) -> Option<Vec<u32>> {
+    let n = w.len()
+    if n >= 3 && w.ends_with("s") {
+        let stem = ""
+        if !w.ends_with("ss") && m.known(w[0..n - 1]) { stem = w[0..n - 1].clone() } else if (w.ends_with("'s") || (n > 4 && w.ends_with("es") && !w.ends_with("ies"))) && m.known(w[0..n - 2]) { stem = w[0..n - 2].clone() } else if n > 4 && w.ends_with("ies") && m.known("${w[0..n - 3]}y") { stem = "${w[0..n - 3]}y" }
+        if !stem.is_empty() { if m.look(stem, tag, stress, next) is .Some(v) { return with_s(v) } }
+    }
+    if n >= 4 && w.ends_with("d") {
+        let stem = ""
+        if !w.ends_with("dd") && m.known(w[0..n - 1]) { stem = w[0..n - 1].clone() } else if n > 4 && w.ends_with("ed") && !w.ends_with("eed") && m.known(w[0..n - 2]) { stem = w[0..n - 2].clone() }
+        if !stem.is_empty() { if m.look(stem, tag, stress, next) is .Some(v) { return with_ed(v) } }
+    }
+    if n >= 5 && w.ends_with("ing") {
+        let stem = ""
+        if n > 5 && m.known(w[0..n - 3]) { stem = w[0..n - 3].clone() } else if m.known("${w[0..n - 3]}e") { stem = "${w[0..n - 3]}e" } else if n > 5 && ((w.byte(n - 4) == w.byte(n - 5) && is_in(w.byte(n - 4).to_u32(), "bcdgklmnprstvxz")) || w.ends_with("cking")) && m.known(w[0..n - 4]) { stem = w[0..n - 4].clone() }
+        if !stem.is_empty() { if m.look(stem, tag, .Some(stress ?? 0.5), next) is .Some(v) { return with_ing(v) } }
+    }
+    .None
+}
+
+fn Sounds.word(m: Sounds, w: str, tag: str, stress: Option<f64>, next: Next) -> Option<Vec<u32>> {
+    let low = small(w)
+    let nl = Next { vowel: next.vowel, to: next.to }
+    if is_sign(w) { return m.look(if w == "%" { "percent" } else if w == "&" { "and" } else if w == "+" { "plus" } else { "at" }, "", .None, nl) }
+    // U.S. and the like, letter by letter
+    if w.contains(".") && all_letters(w.replace(".", "")) {
+        let short = true
+        for p in w.split(".") { if p.len() > 2 { short = false } }
+        if short && !w.trim().split(".")[0].is_empty() && w.split(".").len() > 1 && (w.split(".").len() > 2 || !w.ends_with(".")) { return m.letters(w) }
+    }
+    if low == "a" { return .Some(runes(if tag == "DT" || w == "a" { "ɐ" } else { "ˈA" })) }
+    if low == "am" && w != "AM" { return .Some(runes(if next.vowel.is_none() || w != "am" || (stress ?? 0.0) > 0.0 { "æm" } else { "ɐm" })) }
+    if low == "an" { return .Some(runes("ɐn")) }
+    if w == "I" && tag == "PRP" { return .Some(runes("ˌI")) }
+    if low == "by" && tag == "RB" { return .Some(runes("bˈI")) }
+    if low == "to" { return .Some(runes(match next.vowel { .None => "tu", .Some(v) => if v { "tʊ" } else { "tə" } })) }
+    if low == "in" { return .Some(runes(if next.vowel.is_none() || tag != "IN" { "ˈɪn" } else { "ɪn" })) }
+    if low == "the" { return .Some(runes(if next.vowel ?? false { "ði" } else { "ðə" })) }
+    if low == "vs" || low == "vs." { return m.look("versus", "", .None, nl) }
+    if low == "used" { return .Some(runes(if (tag == "VBD" || tag == "JJ" || tag == "VB") && next.to { "jˈust" } else { "jˈuzd" })) }
+    let x = w.clone()
+    if w.len() > 1 && all_letters(w.replace("'", "")) && w != low && (tag != "NNP" || w.len() > 7) && seek_word(m.gold, w).is_none() && seek_word(m.silver, w).is_none() && (w == large(w) || w == proper(w)) && (seek_word(m.gold, low).is_some() || seek_word(m.silver, low).is_some() || m.grown(low, tag, stress, nl).is_some()) { x = low.clone() }
+    if m.known(x) { return m.look(x, tag, stress, nl) }
+    let n = x.len()
+    if x.ends_with("s'") && m.known("${x[0..n - 2]}'s") { return m.look("${x[0..n - 2]}'s", tag, stress, nl) }
+    if x.ends_with("'") && n > 1 && m.known(x[0..n - 1]) { return m.look(x[0..n - 1], tag, stress, nl) }
+    m.grown(x, tag, stress, nl)
+}
+
+const ONES: str = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+const TENS: str = "zero ten twenty thirty forty fifty sixty seventy eighty ninety"
+
+fn number_words(n: u64) -> str {
+    if n < 20 { return ONES.split(" ")[n].clone() }
+    if n < 100 { let t = TENS.split(" ")[n / 10].clone(); if n % 10 > 0 { t.push(" "); t.push(number_words(n % 10)) }; return t }
+    let size: u64 = 100
+    let name: str = "hundred"
+    for p in ["thousand", "million", "billion", "trillion", "quadrillion"] { let s = if size == 100 { 1000u64 } else { size * 1000 }; if n >= s { size = s; name = p.clone() } else { break } }
+    let t = "${number_words(n / size)} $name"
+    if n % size > 0 { t.push(" "); t.push(number_words(n % size)) }
+    t
+}
+
+fn year_words(n: u64) -> str {
+    let hi = n / 100
+    let lo = n % 100
+    if hi == 0 || (hi % 10 == 0 && lo < 10) { return number_words(n) }
+    if lo == 0 { "${number_words(hi)} hundred" } else if lo < 10 { "${number_words(hi)} oh ${number_words(lo)}" } else { "${number_words(hi)} ${number_words(lo)}" }
+}
+
+fn ordinal_words(n: u64) -> str {
+    let all = number_words(n).split(" ")
+    let l = all[all.len() - 1].clone()
+    let i = all.len() - 1
+    all[i] = if l == "one" { "first" } else if l == "two" { "second" } else if l == "three" { "third" } else if l == "five" { "fifth" } else if l == "eight" { "eighth" } else if l == "nine" { "ninth" } else if l == "twelve" { "twelfth" } else if l.ends_with("y") { "${l[0..l.len() - 1]}ieth" } else { "${l}th" }
+    std.text.join(all, " ")
+}
+
+fn Sounds.spoken(m: Sounds, words: str) -> Vec<u32> {
+    let o: Vec<u32> = []
+    for w in words.split(" ") {
+        if m.look(w, "", if w == "point" { .Some(-2.0) } else { .None }, Next { vowel: .Some(false), to: false }) is .Some(v) { if !o.is_empty() { o.push(32) }; o.append_copy(v) }
+    }
+    o
+}
+
+fn is_number(w: str) -> bool { let d = false; for i in 0..w.len() { let c = w.byte(i); if is_num(c) { d = true } else if c != 44 && c != 46 && !(i == 0 && c == 45) { return false } }; d }
+
+/// A number as it is read aloud. `head`: it starts the word.
+fn Sounds.number(m: Sounds, word: str, money: str, head: bool) -> Option<Vec<u32>> {
+    let k = word.len()
+    while k > 0 && (is_small(word.byte(k - 1)) || word.byte(k - 1) == 39) { k -= 1 }
+    let end = word[k..word.len()].clone()
+    let w0 = word[0..k].clone()
+    if !is_number(w0) || !(end.is_empty() || end == "s" || end == "'s" || end == "ed" || end == "'d" || end == "ing" || end == "st" || end == "nd" || end == "rd" || end == "th") { return .None }
+    let say = ""
+    let minus = w0.starts_with("-")
+    if minus && !head { return .None }
+    if minus { say = "minus " }
+    let w = if minus { w0[1..w0.len()].clone() } else { w0.clone() }
+    let bare = w.replace(",", "")
+    let place = end == "st" || end == "nd" || end == "rd" || end == "th"
+    let whole = all_digits(bare)
+    if bare.len() > 18 { let o: Vec<str> = []; for i in 0..bare.len() { if is_num(bare.byte(i)) { o.push(number_words((bare.byte(i) - 48).to_u64())) } }; return .Some(m.spoken(std.text.join(o, " "))) }
+    let n = if whole { std.num.parse_u64(bare) ?? 0 } else { 0 }
+    if !money.is_empty() {
+        let p = bare.split(".")
+        let a = std.num.parse_u64(p[0]) ?? 0
+        let b: u64 = 0
+        if p.len() > 1 { b = std.num.parse_u64(p[1]) ?? 0; if p[1].len() > 2 { say.push("${number_words(a)} point"); for i in 0..p[1].len() { say.push(" "); say.push(number_words((p[1].byte(i) - 48).to_u64())) }; say.push(" ${money}s"); return .Some(m.spoken(say)) } }
+        let cents = if money == "pound" { "pence" } else if b == 1 { "cent" } else { "cents" }
+        if a > 0 || b == 0 { say.push("${number_words(a)} $money${if a == 1 { "" } else { "s" }}") }
+        if b > 0 { if a > 0 { say.push(" and ") }; say.push("${number_words(b)} $cents") }
+        let o: Vec<u32> = []
+        for x in say.split(" ") { if m.word(x, "", .None, Next { vowel: .Some(false), to: false }) is .Some(v) { if !o.is_empty() { o.push(32) }; o.append_copy(v) } }
+        return .Some(o)
+    }
+    if whole && place { say.push(ordinal_words(n)) } else if whole && w.len() == 4 && !w.contains(",") { say.push(year_words(n)) } else if !head && whole {
+        if bare.starts_with("0") || bare.len() > 3 { for i in 0..bare.len() { say.push(" "); say.push(number_words((bare.byte(i) - 48).to_u64())) } } else if bare.len() == 3 && !bare.ends_with("00") { say.push("${number_words(n / 100)} ${if n % 100 < 10 { "oh " } else { "" }}${number_words(n % 100)}") } else { say.push(number_words(n)) }
+    } else if whole { say.push(number_words(n)) } else {
+        let first = true
+        for p in bare.split(".") { if !first { say.push(" point ") }; if first { if !p.is_empty() { say.push(number_words(std.num.parse_u64(p) ?? 0)) } } else { for i in 0..p.len() { if i > 0 { say.push(" ") }; say.push(number_words((p.byte(i) - 48).to_u64())) } }; first = false }
+    }
+    let v = m.spoken(say.trim())
+    if v.is_empty() { return .None }
+    if end == "s" || end == "'s" { with_s(v) } else if end == "ed" || end == "'d" { with_ed(v) } else if end == "ing" { with_ing(v) } else { .Some(v) }
+}
+
+/// One piece of a sentence with the way it sounds.
+struct Bit { text: str, tag: str, says: Option<Vec<u32>>, space: bool, head: bool, money: str }
+
+fn Sounds.sound(m: Sounds, w: str, tag: str, money: str, head: bool, next: Next) -> Option<Vec<u32>> {
+    let stress: Option<f64> = if w == small(w) { .None } else if w == large(w) { .Some(2.0) } else { .Some(0.5) }
+    if m.word(w, tag, stress, Next { vowel: next.vowel, to: next.to }) is .Some(v) {
+        if !money.is_empty() { let o = v; o.push(32); o.append_copy(m.spoken_as("${money}s")); return .Some(o) }
+        return .Some(v)
+    }
+    m.number(w, money, head)
+}
+
+fn Sounds.spoken_as(m: Sounds, w: str) -> Vec<u32> { m.word(w, "NNS", .None, Next { vowel: .Some(false), to: false }) ?? [] }
+
+fn weight(v: [u32]) -> u64 { let s: u64 = 0; for c in v { s += if is_in(c, "AIOQWYʤʧ") { 2 } else { 1 } }; s }
+
+/// The parts of a chunk without spaces: words, numbers, marks.
+fn parts_of(chunk: str) -> Vec<str> {
+    let b = std.bytes.of_str(chunk)
+    let n = b.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        if is_num(b[i]) || (b[i] == 45 && i == 0 && n > 1 && is_num(b[1])) || ((b[i] == 46) && i + 1 < n && is_num(b[i + 1]) && (i == 0 || !is_num(b[i - 1]))) {
+            while j < n && (is_num(b[j]) || ((b[j] == 44 || b[j] == 46) && j + 1 < n && is_num(b[j + 1]))) { j += 1 }
+        } else if is_cap(b[i]) || is_small(b[i]) {
+            while j < n {
+                let c = b[j]
+                if c == 39 && j + 1 < n && (is_cap(b[j + 1]) || is_small(b[j + 1])) { j += 2; continue }
+                if !is_cap(c) && !is_small(c) { break }
+                // smallLarge and LARGELarge break in two
+                if is_cap(c) && (is_small(b[j - 1]) || (j + 1 < n && is_small(b[j + 1]) && is_cap(b[j - 1]))) { break }
+                j += 1
+            }
+        } else { while j < n && !chunk.is_char_boundary(j) { j += 1 } }
+        out.push(chunk[i..j].clone())
+        i = j
+    }
+    out
+}
+
+/// The plain letters behind the ones with accents, and one kind of each mark.
+fn plain(text: str) -> str {
+    let o = ""
+    for c in text.chars() {
+        let u: u32 = c
+        let from = "àáâãäåèéêëìíîïòóôõöùúûüñçÀÁÂÃÄÅÈÉÊËÌÍÎÏÒÓÔÕÖÙÚÛÜÑÇ"
+        let to = "aaaaaaeeeeiiiiooooouuuuncAAAAAAEEEEIIIIOOOOOUUUUNC"
+        let k: u64 = 0
+        let hit = false
+        for d in from.chars() { let x: u32 = d; if x == u { hit = true; break }; k += 1 }
+        if hit { o.push(to[k..k + 1]) } else if u == 0x2018 || u == 0x2019 || u == 0x2BC { o.push("'") } else if u == 0x2013 || u == 0x2212 { o.push("-") } else if u == 9 || u == 10 || u == 13 || u == 0xA0 { o.push(" ") } else if u == 0x201C || u == 0x201D || u == 0xAB || u == 0xBB { o.push("\"") } else { o.push_char(c) }
+    }
+    o.replace("...", "…").replace(" - ", " — ").replace("--", "—")
+}
+
+/// The part each word plays, as the Mac sees it, by where the word starts.
+fn Sounds.roles(m: Sounds, text: str) -> Map<u64, str> needs { Metal } fails { std.Malformed } {
+    let out: Map<u64, str> = Map.new()
+    let pool = Metal.pool()
+    let s = ns(text)?
+    let _ = Metal.m1(m.tagger, sel(c"setString:"), s)
+    let n = Metal.m0(s, sel(c"length"))
+    let i: u64 = 0
+    while i < n {
+        let r: Vec<u64> = [0, 0]
+        let t = Metal.tag_at(m.tagger, sel(c"tagAtIndex:scheme:tokenRange:sentenceRange:"), i, m.scheme, mut r, 0)
+        if t != 0 { out.insert(r[0], Metal.chars(t, sel(c"UTF8String")).to_str() ?? "") }
+        i = std.num.max(i + 1, r[0] + r[1])
+    }
+    Metal.drain(pool)
+    out
+}
+
+fn tag_of(role: str, w: str, before: str, start: bool) -> str {
+    let low = small(w)
+    if role == "Determiner" { return "DT" }
+    if role == "Pronoun" { return if low == "that" { if start { "DT" } else { "WDT" } } else if low == "this" { "DT" } else { "PRP" } }
+    if role == "Preposition" || role == "Conjunction" { return "IN" }
+    if role == "Adverb" { return "RB" }
+    if role == "Adjective" { return "JJ" }
+    if role == "Number" { return "CD" }
+    if role == "Verb" {
+        // which "read": after to, will, can... it is still to come
+        for x in ["to", "will", "would", "can", "could", "should", "may", "might", "must", "shall", "do", "does", "did", "don't", "didn't", "doesn't", "can't", "won't", "let's", "please", "i'll", "you'll", "we'll", "they'll"] { if before == x { return "VB" } }
+        return if start { "VB" } else { "VBD" }
+    }
+    if role == "Noun" || role == "OtherWord" { return if is_cap(w.byte(0)) && !start { "NNP" } else { "NN" } }
+    role.clone()
+}
+
+/// The signs of a text, as Kokoro reads them.
+fn Sounds.signs(mut m: Sounds, text: str) -> str needs { Metal } fails { std.Malformed } {
+    let t = plain(text).trim().clone()
+    let roles = m.roles(t)?
+    let bits: Vec<Vec<Bit>> = []
+    // where each byte falls in the Mac's own count
+    let place: Vec<u64> = []
+    let k: u64 = 0
+    for c in t.chars() { let u: u32 = c; for _i in 0..(if u < 0x80 { 1u64 } else if u < 0x800 { 2u64 } else if u < 0x10000 { 3u64 } else { 4u64 }) { place.push(k) }; k += if u < 0x10000 { 1u64 } else { 2 } }
+    let at: u64 = 0
+    let before = ""
+    let start = true
+    let money = ""
+    let open = true
+    for chunk in t.split(" ") {
+        let base = at
+        at += chunk.len() + 1
+        if chunk.is_empty() { continue }
+        // Dr. and etc. keep their dot
+        let ps: Vec<str> = []
+        let core = chunk.clone()
+        let tail = ""
+        while !core.is_empty() && ",;:!?)\"".contains(core[core.floor_char_boundary(core.len() - 1)..core.len()]) { let z = core.floor_char_boundary(core.len() - 1); tail = "${core[z..core.len()]}$tail"; core = core[0..z].clone() }
+        if core.ends_with(".") && core.len() > 1 && (m.gold.lookup(core).is_some() || (all_letters(core.replace(".", "")) && core.split(".").len() > 2)) { ps.push(core.clone()); ps.append_cloned(parts_of(tail)) } else { ps = parts_of(chunk) }
+        let row: Vec<Bit> = []
+        let p = base
+        for x in ps {
+            let u = runes(x)[0]
+            let word = is_cap(x.byte(0)) || is_small(x.byte(0)) || is_num(x.byte(0)) || is_num(x.byte(x.len() - 1))
+            let b = Bit { text: x.clone(), tag: "", says: .None, space: false, head: row.is_empty(), money: "" }
+            if x == "$" || x == "£" || x == "€" { money = if x == "$" { "dollar" } else if x == "£" { "pound" } else { "euro" }; b.says = .Some([]) } else if x == "\"" { b.says = .Some([if open { 0x201C } else { 0x201D }]); open = !open } else if is_stop(u) || u == 40 || u == 41 { b.says = .Some([u]); start = u == 46 || u == 33 || u == 63 } else if word {
+                b.tag = if is_num(x.byte(0)) { "CD" } else { tag_of(roles.lookup(place[p]) ?? "Noun", x, before, start) }
+                let big = false
+                for z in ["hundred", "thousand", "million", "billion", "trillion"] { if small(x) == z { big = true } }
+                if !money.is_empty() && !big && !is_num(x.byte(0)) && x != "." { money = "" }
+                b.money = money.clone()
+                before = small(x)
+                start = false
+            } else if !is_sign(x) && x != "-" && x != "'" && x != "/" && x != "_" { b.says = .Some([]) }
+            p += x.len()
+            row.push(b)
+        }
+        if row.is_empty() { continue }
+        // the currency goes to the last word of the amount
+        let last = row.len() - 1
+        row[last].space = true
+        bits.push(row)
+    }
+    for i in 0..bits.len() { if i + 1 < bits.len() { let l = bits[i].len() - 1; let big = false; for z in ["hundred", "thousand", "million", "billion", "trillion"] { if small(bits[i + 1][0].text) == z { big = true } }; if big { bits[i][l].money = "" } } }
+    let next = Next { vowel: .None, to: false }
+    let i = bits.len()
+    while i > 0 {
+        i -= 1
+        next = m.settle(mut bits[i], next)?
+    }
+    let o = ""
+    for row in bits { for b in row { for c in b.says ?? [] { o.push_char(std.text.Char(if c == 0x27E { 84 } else if c == 0x294 { 116 } else { c })) }; if b.space { o.push(" ") } } }
+    o.trim().clone()
+}
+
+fn Next.after(n: Next, v: [u32], word: str) -> Next {
+    let vowel = n.vowel
+    for c in v { if is_stop(c) { vowel = .None; break }; if is_vowel(c) { vowel = .Some(true); break }; if is_in(c, "bdfhjklmnpstvwzðŋɡɹɾʃʒʤʧθ") { vowel = .Some(false); break } }
+    Next { vowel, to: small(word) == "to" }
+}
+
+fn is_joint(s: str) -> bool { for i in 0..s.len() { if !is_in(s.byte(i).to_u32(), "',-._/") { return false } }; true }
+
+/// Finds the longest known pieces of a chunk, from its end backwards, and gives each its sound.
+fn Sounds.settle(mut m: Sounds, mut row: Vec<Bit>, next0: Next) -> Next needs { Metal } fails { std.Malformed } {
+    let next = next0
+    let right = row.len()
+    let guess = false
+    while right > 0 {
+        if row[right - 1].says is .Some(v) { next = next.after(v, row[right - 1].text); right -= 1; continue }
+        let left: u64 = 0
+        let found = false
+        while left < right {
+            let clear = true
+            let w = ""
+            for j in left..right { if row[j].says.is_some() { clear = false }; w.push(row[j].text) }
+            if clear {
+                let tag = row[left].tag.clone()
+                if m.sound(w, tag, row[right - 1].money, row[left].head || row[left].tag == "CD", Next { vowel: next.vowel, to: next.to }) is .Some(v) {
+                    next = next.after(v, w)
+                    row[left].says = .Some(v)
+                    for j in left + 1..right { row[j].says = .Some([]) }
+                    right = left
+                    found = true
+                    break
+                }
+            }
+            left += 1
+        }
+        if found { continue }
+        if is_joint(row[right - 1].text) { row[right - 1].says = .Some([]) } else {
+            let v = m.guess(row[right - 1].text)
+            next = next.after(v, row[right - 1].text)
+            row[right - 1].says = .Some(v)
+        }
+        right -= 1
+    }
+    // parts of one word: at most half of them keep the strong stress
+    let odd = false
+    let live: Vec<u64> = []
+    let kinds: Vec<bool> = [false, false, false]
+    for j in 0..row.len() {
+        if row[j].tag.is_empty() && !is_sign(row[j].text) { if row[j].text == "/" { odd = true }; continue }
+        for z in 0..row[j].text.len() { let c = row[j].text.byte(z); if is_cap(c) || is_small(c) { kinds[0] = true } else if is_num(c) { kinds[1] = true } else if !is_in(c.to_u32(), "',-._/") { kinds[2] = true } }
+        if !(row[j].says ?? []).is_empty() { live.push(j) }
+    }
+    if odd || (kinds[0] && kinds[1]) || (kinds[2] && live.len() > 1) {
+        for k in 1..live.len() { let v: Vec<u32> = [32]; v.append_copy(row[live[k]].says ?? []); row[live[k]].says = .Some(v) }
+        return next
+    }
+    if live.len() < 2 { return next }
+    if live.len() == 2 && row[live[0]].text.len() == 1 { let v = pressed(row[live[1]].says ?? [], .Some(-0.5)); row[live[1]].says = .Some(v); return next }
+    let strong: u64 = 0
+    for j in live { if has(row[j].says ?? [], SHARP) { strong += 1 } }
+    if strong <= (live.len() + 1) / 2 { return next }
+    let order = live.clone()
+    // the lightest give way first
+    for a in 0..order.len() { for b in a + 1..order.len() { let x = row[order[a]].says ?? []; let y = row[order[b]].says ?? []; let kx = weight(x) + if has(x, SHARP) { 1000 } else { 0 }; let ky = weight(y) + if has(y, SHARP) { 1000 } else { 0 }; if ky < kx { let z = order[a]; order[a] = order[b]; order[b] = z } } }
+    for k in 0..order.len() / 2 { let v = pressed(row[order[k]].says ?? [], .Some(-0.5)); row[order[k]].says = .Some(v) }
+    next
+}
+
+/// Lines up letters and sounds of the known words: every letter gets none, one or two sounds.
+fn Sounds.study(mut m: Sounds) {
+    let score: Map<u64, f64> = Map.new()
+    for round in 0..3u64 {
+        let count: Map<u64, f64> = Map.new()
+        let total = Vec.filled<f64>(27, 1.0)
+        m.spell.clear()
+        m.says.clear()
+        for which in 0..2u64 {
+            let d = if which == 0 { m.gold.keys_view() } else { m.silver.keys_view() }
+            for i in 0..d.len() {
+                // half the words are enough to learn from in the first rounds
+                if round < 2 && i % 8 != 0 { continue }
+                let w = small(d[i])
+                if w.len() < 3 || !all_letters(w) || (d[i] == large(d[i])) { continue }
+                let s = (if which == 0 { m.gold.lookup(d[i]) } else { m.silver.lookup(d[i]) }) ?? ""
+                if s.starts_with("{") { s = way(s, "DEFAULT") ?? "" }
+                let u: Vec<u32> = []
+                let mark: u32 = 0
+                for c in runes(s) { if c == SHARP { mark = 1 } else if c == SOFT { mark = 2 } else { u.push(c | (mark << 13)); mark = 0 } }
+                let n = w.len()
+                let k = u.len()
+                if k > n * 2 || k == 0 { continue }
+                let best = Vec.filled<f64>((n + 1) * (k + 1), -1.0e18)
+                let from = Vec.filled<u64>((n + 1) * (k + 1), 0)
+                best[0] = 0.0
+                for a in 0..n {
+                    let l = (w.byte(a) - 97).to_u64()
+                    let vl = is_in(w.byte(a).to_u32(), "aeiouy")
+                    for b in 0..k + 1 {
+                        let here = best[a * (k + 1) + b]
+                        if here < -1.0e17 { continue }
+                        for t in 0..3u64 {
+                            if b + t > k { break }
+                            let code: u64 = 0
+                            if t > 0 { code = u[b].to_u64() }
+                            if t > 1 { code = code | (u[b + 1].to_u64() << 15) }
+                            let p: f64 = -1.5
+                            if round == 0 { if t == 2 { p = -3.0 } else if t == 1 { p = if is_vowel(u[b] & 8191) == vl { 0.0 } else { -4.0 } } } else { p = score.lookup((l << 32) | code) ?? -14.0 }
+                            let q = (a + 1) * (k + 1) + b + t
+                            if here + p > best[q] { best[q] = here + p; from[q] = t }
+                        }
+                    }
+                }
+                if best[n * (k + 1) + k] < -1.0e17 { continue }
+                let b = k
+                let codes = Vec.filled<u32>(n, 0)
+                for z in 0..n {
+                    let a = n - z
+                    let t = from[a * (k + 1) + b]
+                    b -= t
+                    let code: u32 = 0
+                    if t > 0 { code = u[b] }
+                    if t > 1 { code = code | (u[b + 1] << 15) }
+                    codes[a - 1] = code
+                }
+                if round == 2 { m.spell.push(0); m.says.push(0); for a in 0..n { m.spell.push(w.byte(a) - 96); m.says.push(codes[a]) } } else {
+                    for a in 0..n { let l = (w.byte(a) - 97).to_u64(); let key = (l << 32) | codes[a].to_u64(); count.insert(key, (count.lookup(key) ?? 0.0) + 1.0); total[l] = total[l] + 1.0 }
+                }
+            }
+        }
+        if round < 2 { score = Map.new(); for key in count.keys_view() { score.insert(key, ((count.lookup(key) ?? 0.0) / total[key >> 32]).ln()) } }
+    }
+    m.spell.push(0)
+    m.says.push(0)
+}
+
+/// How a word never seen may sound: each letter as in the words that share most of what surrounds it.
+fn Sounds.guess(mut m: Sounds, word: str) -> Vec<u32> {
+    let w: Vec<u8> = [0]
+    for i in 0..word.len() { let c = small(word).byte(i); if is_small(c) { w.push(c - 96) } }
+    w.push(0)
+    if w.len() == 2 { return [] }
+    // nothing to open the mouth on: letter by letter
+    let open = false
+    for c in w { if is_in(c.to_u32() + 96, "aeiouy") { open = true } }
+    if !open { if m.letters(word) is .Some(v) { return v } }
+    if m.spell.is_empty() { m.study() }
+    let u: Vec<u32> = []
+    let s = m.spell.view_of()
+    let last: u32 = 0
+    for i in 1..w.len() - 1 {
+        let votes: Map<u32, f64> = Map.new()
+        let bar: u64 = 0
+        for j in 1..s.len() - 1 {
+            if s[j] != w[i] || s[j - 1] != w[i - 1] && s[j + 1] != w[i + 1] { continue }
+            let a: u64 = 0
+            while a < 5 && a < i && s[j - 1 - a] == w[i - 1 - a] { a += 1; if s[j - a] == 0 { a += 1; break } }
+            let b: u64 = 0
+            while b < 5 && i + 1 + b < w.len() && s[j + 1 + b] == w[i + 1 + b] { b += 1; if s[j + b] == 0 { b += 1; break } }
+            if a + b + 3 < bar { continue }
+            if a + b > bar { bar = a + b }
+            let p = (1u64 << (2 * (a + b))).to_f64() * if m.says[j - 1] & 0x0FFF9FFF == last & 0x0FFF9FFF { 16.0 } else { 1.0 }
+            votes.insert(m.says[j], (votes.lookup(m.says[j]) ?? 0.0) + p)
+        }
+        let best: u32 = 0
+        let top: f64 = -1.0
+        for k in votes.keys_view() { let v = votes.lookup(k) ?? 0.0; if v > top { top = v; best = k } }
+        last = best
+        if best & 32767 != 0 { u.push(best & 32767) }
+        if best >> 15 != 0 { u.push(best >> 15) }
+    }
+    // one strong stress, no more and no less
+    let o: Vec<u32> = []
+    let strong = false
+    for c in u { let k = c >> 13; if k == 1 && !strong { o.push(SHARP); strong = true } else if k != 0 { o.push(SOFT) }; o.push(c & 8191) }
+    if !strong { if has(o, SOFT) { return pressed(o, .Some(1.0)) }; return pressed(o, .Some(2.0)) }
+    o
+}

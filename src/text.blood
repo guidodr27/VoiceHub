@@ -1,0 +1,68 @@
+namespace voce
+
+/// Cuts text into the pieces the model knows, by the merge table of its own tokenizer file.
+struct Words { id: Map<str, u64>, rank: Map<str, u64> }
+
+fn Words.open(path: str) -> Words needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    let all = std.json.Value.parse_bytes(std.sys.Fs.read(path)?)?
+    let model = all.get("model")?
+    let id: Map<str, u64> = Map.new()
+    let rank: Map<str, u64> = Map.new()
+    match model.get("vocab")? { .Object { keys, values } => for i in 0..keys.len() { id.insert(keys[i].clone(), values[i].as_u64() ?? 0) }, _ => {} }
+    match model.get("merges")? { .List { items } => for i in 0..items.len() { rank.insert(items[i].as_str() ?? "", i) }, _ => {} }
+    Words { id, rank }
+}
+
+fn han(c: u32) -> bool { c >= 0x4E00 && c <= 0x9FFF }
+
+fn Words.cut(w: Words, text: str) -> Vec<u64> {
+    let s = "▁${text.replace(" ", "▁")}"
+    let bits: Vec<str> = []
+    for c in s.chars() {
+        let one = ""
+        one.push_char(c)
+        if w.id.contains(one) { bits.push(one) } else { for b in std.bytes.of_str(one) { bits.push("<0x${hex2(b)}>") } }
+    }
+    while bits.len() > 1 {
+        let best = std.u64.MAX
+        let at: u64 = 0
+        for i in 0..bits.len() - 1 {
+            let r = w.rank.lookup("${bits[i]} ${bits[i + 1]}") ?? std.u64.MAX
+            if r < best { best = r; at = i }
+        }
+        if best == std.u64.MAX { break }
+        let next: Vec<str> = []
+        for i in 0..bits.len() {
+            if i == at { next.push("${bits[i]}${bits[i + 1]}") } else if i != at + 1 { next.push(bits[i].clone()) }
+        }
+        bits = next
+    }
+    let out: Vec<u64> = []
+    for b in bits {
+        let bare = b.replace("▁", "")
+        let n: u64 = 0
+        let all = true
+        for c in bare.chars() { n += 1; if !han(c) { all = false } }
+        if all && n > 1 {
+            for c in bare.chars() { let one = ""; one.push_char(c); out.push(w.id.lookup(one) ?? 0) }
+        } else { out.push(w.id.lookup(b) ?? 0) }
+    }
+    out
+}
+
+fn hex2(b: u8) -> str {
+    let d = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    "${d[hi..hi + 1]}${d[lo..lo + 1]}"
+}
+
+/// One line, single spaces: what the model was trained on.
+fn tidy(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { if !gap { out.push(" ") }; gap = true } else { out.push_char(c); gap = false }
+    }
+    out
+}

@@ -1,0 +1,465 @@
+namespace voce
+
+/// A recording made ready to be copied: how long, its words, its drawing, what to know about it. `bad` says why it cannot be used.
+struct Sample { secs: f64, words: str, peaks: str, warn: str, bad: str, x: Vec<f32> }
+
+/// A trial that came out of the engine.
+struct Trial { path: str, peaks: str, secs: f64 }
+
+/// The best stretch of a recording at 24 kHz: no silence at the edges, and at most 28 seconds, cut where nobody talks.
+/// The model listens to half a minute, and words and sound must end together.
+fn best_part(x: Vec<f32>) -> Sample needs { Metal } {
+    let no = Sample { x: [], secs: 0.0, words: "", peaks: "", warn: "", bad: tr("In questa registrazione non sento nessuno parlare.", "Nobody is heard talking in this recording.") }
+    let step: u64 = 480
+    let loud: Vec<f32> = []
+    for i in 0..x.len() / step { let s: f32 = 0.0; for k in 0..step { s += x[i * step + k] * x[i * step + k] }; loud.push((s / 480.0).sqrt()) }
+    if loud.len() < 10 { return no }
+    let order: Vec<u64> = []
+    for l in loud { order.push((l * 1.0e6).to_u64()) }
+    order.sort()
+    let top = order[order.len() * 9 / 10].to_f32() / 1.0e6
+    let floor = order[order.len() / 20].to_f32() / 1.0e6
+    if top < 0.002 { return no }
+    let from = loud.len()
+    let to: u64 = 0
+    for i in 0..loud.len() { if loud[i] > top * 0.12 { if from > i { from = i }; to = i } }
+    from = if from > 5 { from - 5 } else { 0 }
+    to = std.num.min(loud.len(), to + 10)
+    let warn = ""
+    if to - from > 1400 {
+        // the quietest fifth of a second between second 14 and second 28
+        let best = from + 1400
+        let least: f32 = 1.0e9
+        for i in from + 700..from + 1390 { let s: f32 = 0.0; for k in 0..10u64 { s += loud[i + k] }; if s < least { least = s; best = i + 5 } }
+        to = best
+        warn = tr("Ho tenuto solo l'inizio: al modello bastano 28 secondi.", "Only the beginning is kept: 28 seconds are enough for the model.")
+    }
+    let v = x.slice(from * step, to * step)
+    let secs = v.len().to_f64() / 24000.0
+    if secs < 2.5 { return Sample { bad: tr("Troppo corta: servono almeno 5 secondi di voce.", "Too short: at least 5 seconds of talking are needed."), ..no } }
+    let burnt: u64 = 0
+    for s in v { if s.abs() > 0.985 { burnt += 1 } }
+    if burnt * 2000 > v.len() { warn = tr("Il volume è troppo alto e gracchia: meglio registrare più lontano.", "It is too loud and crackles: better record from further away.") }
+    else if floor > top * 0.13 { warn = tr("C'è rumore o musica di sottofondo: finirà anche nella voce copiata.", "There is noise or music behind: it will end up in the copied voice too.") }
+    else if secs < 5.0 { warn = tr("È corta: con 10 secondi la voce verrebbe più simile.", "It is short: with 10 seconds the voice would be closer.") }
+    // a faint recording would give a faint voice
+    let x = evened(v, 0.4)
+    Sample { secs, words: "", peaks: peaks(x), warn, bad: "", x }
+}
+
+/// Makes a sound louder when its highest point is under `least`.
+fn evened(x: Vec<f32>, least: f32) -> Vec<f32> {
+    let top: f32 = 0.0
+    for v in x { top = std.num.max(top, v.abs()) }
+    if top >= least || top < 0.0005 { return x.clone() }
+    let out = Vec.with_capacity<f32>(x.len())
+    for v in x { out.push(v * 0.8 / top) }
+    out
+}
+
+/// Gets a recording ready in `prove/voce.wav` and writes down its words, if a listening model is there.
+fn Scribe.sample(mut s: Scribe, path: str) -> Sample needs { Metal, std.sys.Fs, std.sys.Process } {
+    let raw = "${s.home}/prove/intera.wav"
+    let x: Vec<f32> = []
+    try {
+        std.sys.Fs.make_dir_all("${s.home}/prove")?
+        // the system's own converter reads every common sound file
+        let done = std.sys.Process.run_status(std.sys.Command { args: ["-f", "WAVE", "-d", "LEI16@24000", "-c", "1", path.clone(), raw.clone()], ..std.sys.command("/usr/bin/afconvert") })?
+        if done.status == (.Code { code: 0 }) {
+            let b = std.sys.Fs.read(raw)?
+            // a whole film may have been chosen: ten minutes are more than enough to find the voice
+            b.truncate(std.num.min(b.len(), 28800000))
+            x = read_wav(b)?.x
+        }
+    } catch { std.sys.IoError { .. } => {}, std.Malformed { .. } => {} }
+    let _ = std.sys.Fs.remove(raw) ?? ()
+    let v = best_part(x)
+    if x.is_empty() { v.bad = tr("Non riesco a leggere quel file audio.", "That sound file cannot be read.") }
+    if !v.bad.is_empty() { return v }
+    let kept = try { std.sys.Fs.write_atomic("${s.home}/prove/voce.wav", wav16(v.x, 24000))?; true } catch { std.sys.IoError { .. } => false }
+    if !kept { v.bad = tr("Non riesco a salvare la voce: controlla lo spazio sul disco.", "Cannot save the voice: check the disk space."); return v }
+    // the language chosen for dictation has nothing to do with this voice
+    let tongue = s.tongue.clone()
+    s.tongue = ""
+    if s.able() { v.words = s.heard(resample(Sound { rate: 24000, x: v.x.clone() }, 16000)).trim().clone() }
+    s.tongue = tongue
+    v.x = []
+    v
+}
+
+/// What a new voice says to be heard, by language: long enough to be copied from later.
+const TRIALS: [str; 7] = [
+    "Buongiorno. Oggi vi racconto una storia vera, successa molti anni fa in un piccolo paese di mare. Nessuno ci credeva, eppure andò proprio così."
+    "Good morning. Today I want to tell you a true story, from many years ago, in a small town by the sea. Nobody believed it, and yet it really happened."
+    "Good morning. Today I want to tell you a true story, from many years ago, in a small town by the sea. Nobody believed it, and yet it really happened."
+    "Buenos días. Hoy les cuento una historia real, que ocurrió hace muchos años en un pequeño pueblo junto al mar. Nadie la creía, pero fue exactamente así."
+    "Bonjour. Aujourd'hui je vous raconte une histoire vraie, arrivée il y a longtemps dans un petit village au bord de la mer. Personne n'y croyait, et pourtant."
+    "Guten Morgen. Heute erzähle ich Ihnen eine wahre Geschichte, die vor vielen Jahren in einem kleinen Dorf am Meer geschah. Niemand glaubte daran, und doch war es so."
+    "Bom dia. Hoje eu conto uma história real, que aconteceu há muitos anos numa pequena cidade à beira do mar. Ninguém acreditava, mas foi exatamente assim."
+]
+
+/// The most common little words of each language, to tell which one is written.
+const LITTLE: [str; 7] = [" il lo la che di è per non un una sono mi del della con anche ", " the and to of is you that it was for with this ", "", " el los las que y es una por con del más muy ", " le les des et est je vous une pas dans que pour ", " der die das und ich ist nicht ein eine mit zu wir ", " o os que não uma um com é para do da mais "]
+
+/// The number of the language of some words; English when it cannot tell.
+fn language_of(words: str) -> u64 {
+    let best: u64 = 1
+    let most: u64 = 0
+    for l in 0..LITTLE.len() {
+        let n: u64 = 0
+        for w in small(tidy(words)).replace(",", "").replace(".", "").split(" ") { if !w.is_empty() && LITTLE[l].contains(" $w ") { n += 1 } }
+        if n > most { most = n; best = l }
+    }
+    best
+}
+
+/// The model follows directions in English and pays no heed to Italian ones: these are the words people use for voices.
+const MEANINGS: str = "molto grave=very deep, very low-pitched|molto profonda=very deep, very low-pitched|grave=deep, low-pitched|profonda=deep, low-pitched|profondo=deep, low-pitched|bassa=low-pitched|acuta=high-pitched|alta=high-pitched|squillante=bright, high-pitched|roca=raspy, husky|rauca=raspy, husky|roco=raspy, husky|graffiante=gravelly, raspy|ruvida=rough, gravelly|vellutata=velvety, smooth|morbida=soft, smooth|dolce=sweet, gentle|gentile=gentle, kind|calda=warm|caldo=warm|calorosa=warm, friendly|fredda=cold, detached|limpida=clear, crisp|chiara=clear|nasale=nasal|sottile=thin, light|potente=powerful|forte=strong, powerful|debole=weak, frail|tremante=trembling, shaky|stanca=tired|stanco=tired|lenta=slow pace|lento=slow pace|lentamente=slow pace|veloce=fast pace|rapida=fast pace|calma=calm|calmo=calm|tranquilla=calm, relaxed|rilassata=relaxed|rassicurante=reassuring|seria=serious|serio=serious|severa=stern|autorevole=authoritative|elegante=elegant|allegra=cheerful|allegro=cheerful|felice=happy|gioiosa=joyful|energica=energetic|vivace=lively|entusiasta=enthusiastic|giocosa=playful|simpatica=friendly, playful|ironica=ironic|triste=sad|malinconica=melancholic|arrabbiata=angry|arrabbiato=angry|misteriosa=mysterious|misterioso=mysterious|inquietante=eerie, unsettling|cattiva=villainous|cattivo=villainous|drammatica=dramatic|epica=epic|sussurrata=whispering|sussurrando=whispering|sussurro=whispering|sensuale=intimate, breathy|naturale=natural|professionale=professional|narratore=narrator|narratrice=narrator|documentario=documentary narrator|documentari=documentary narrator|telegiornale=news anchor|giornalista=news anchor|radio=radio host|pubblicità=commercial voice-over|favole=fairy tale storyteller|fiabe=fairy tale storyteller|audiolibro=audiobook narrator|insegnante=teacher|professore=professor|pirata=pirate|strega=witch|mago=wizard|robot=robotic|militare=military|cowboy=cowboy|donna=woman|signora=mature lady|ragazza=young woman|bambina=little girl|nonna=grandmother|uomo=man|signore=gentleman|ragazzo=young man|bambino=little boy|nonno=grandfather|giovane=young|adulta=adult|adulto=adult|anziana=elderly|anziano=elderly|vecchia=old|vecchio=old|mezza età=middle-aged|accento americano=American accent|accento inglese=British accent|accento britannico=British accent|accento italiano=Italian accent|accento francese=French accent|accento spagnolo=Spanish accent|accento tedesco=German accent|accento russo=Russian accent"
+const EMPTY_WORDS: str = " una un voce con di da e ma il la lo i gli le che come del della dei per molto poco più tono in su al alla a ed o è dal parla parlata racconta raccontare po quasi sempre bella bello "
+
+/// Directions in English, and the words that were not understood.
+struct Meant { said: str, lost: str }
+
+/// Italian words become the English the model knows. A text without any of them is taken as it is.
+fn meaning_of(how: str) -> Meant {
+    let left = " ${small(tidy(how)).replace(",", " ").replace(".", " ").replace(";", " ").replace("'", " ")} "
+    let said: Vec<str> = []
+    for line in MEANINGS.split("|") {
+        let k = line.find("=") ?? 0
+        let it = line[0..k].clone()
+        if left.contains(" $it ") { left = left.replace(" $it ", "  "); said.push(line[k + 1..line.len()].clone()) }
+    }
+    if said.is_empty() { return Meant { said: tidy(how).replace("(", " ").replace(")", " ").trim().clone(), lost: "" } }
+    let lost: Vec<str> = []
+    for w in left.split(" ") { if !w.is_empty() && !EMPTY_WORDS.contains(" $w ") { lost.push(w.clone()) } }
+    Meant { said: std.text.join(said, ", "), lost: std.text.join(lost, ", ") }
+}
+
+const SEXES: [str; 3] = ["", "woman", "man"]
+const AGES: [str; 6] = ["", "child", "teenage", "young", "middle-aged", "elderly"]
+const PITCHES: [str; 5] = ["", "very deep and low-pitched voice", "low-pitched voice", "medium-pitched voice", "high-pitched voice"]
+const MOODS: [str; 8] = ["natural and conversational tone", "documentary narrator, clear and engaging", "warm and friendly storyteller", "cheerful and energetic", "calm, slow and relaxing", "serious and authoritative news anchor", "mysterious and dramatic", "whispering very softly"]
+const ACCENTS: [str; 7] = ["", "American accent", "British accent", "", "", "", ""]
+
+/// The choices of the page as one direction.
+fn direction(sex: u64, age: u64, pitch: u64, mood: u64, tongue: u64, more_words: str) -> str {
+    let who = if age == 1 && sex == 1 { "A little girl" } else if age == 1 && sex == 2 { "A little boy" } else if age == 1 { "A young child" } else {
+        let noun = if SEXES[sex].is_empty() { "person" } else { SEXES[sex].clone() }
+        if sex == 0 && age == 0 { "" } else if age == 0 { "A $noun" } else if age == 5 { "An elderly $noun" } else { "A ${AGES[age]} $noun" }
+    }
+    let out = ""
+    // said first, it is respected more often
+    let kind = if age == 1 || sex == 0 { "" } else if sex == 1 { "Female voice" } else { "Male voice" }
+    for p in [kind.clone(), who, PITCHES[pitch].clone(), MOODS[mood].clone(), ACCENTS[tongue].clone(), more_words.clone()] { if !p.is_empty() { if !out.is_empty() { out.push(", ") }; out.push(p) } }
+    out
+}
+
+/// A voice one can take away: where it is and what it is.
+struct Kept { name: str, path: str, kind: str, peaks: str, own: bool }
+
+fn kept_in(dir: str, own: bool) -> Vec<Kept> needs { Metal, std.sys.Fs } {
+    let out: Vec<Kept> = []
+    for v in voices_in(dir) {
+        try {
+            let s = read_wav(std.sys.Fs.read(v.wav)?)?
+            let secs = tenth(s.x.len().to_f64() / s.rate.to_f64())
+            let kind = if own { tr("Copiata", "Copied") } else { tr("Di VoiceHub", "From VoiceHub") }
+            try { if text_of(std.json.Value.parse_bytes(std.sys.Fs.read("$dir/${v.name}.json")?)?, "kind") == "creata" { kind = tr("Creata", "Created") } } catch { std.json.Bad { .. } => {}, std.sys.IoError { .. } => {} }
+            out.push(Kept { name: v.name.clone(), path: v.wav.clone(), kind: "$kind · $secs s", peaks: peaks(s.x), own })
+        } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+    }
+    out
+}
+
+/// The page of the voices. `tab` is 0 to copy and 1 to create; `mic` is the recorder while it runs.
+/// `strip` is the recording as it will be copied, `echo_` the trial of its copy, `trials` the three created.
+struct Booth {
+    tab: u64, name: ui.TextField, title: ui.TextField, how: ui.TextField, may: bool, words: Paper, strip: Vec<Trial>, echo_: Vec<Trial>, trials: Vec<Trial>, best: u64, kept: Vec<Kept>
+    mic: u64, secs: u64, levels: Vec<f32>, reading: bool, again: u64, asked: u64, tongue: u64, said: str, recipe: str
+}
+
+fn Booth.new(words: Paper) -> Booth { Booth { tab: 0, name: ui.TextField {}, title: ui.TextField {}, how: ui.TextField {}, may: false, words, strip: [], echo_: [], trials: [], best: 0, kept: [], mic: 0, secs: 0, levels: Vec.filled<f32>(22, 0.0), reading: false, again: 0, asked: 0, tongue: 0, said: "", recipe: "" } }
+
+fn Booth.draw(b: Booth, w: Win, mut v: ui.View<Msg>, wide: f32) needs { Metal } {
+    tabs(mut v, "kinds", [tr("Clona una voce", "Clone a voice"), tr("Crea una voce", "Create a voice")], b.tab, 13.0, 34.0, false)
+    gap(mut v, "g2", 10.0)
+    let st = v.style(ui.Style { bg: .Some(ink(RAISE)), pad: ui.Insets.all(14.0) })
+    v.col("panel", ui.Box { h: px(PANEL), style: st }) { mut v => if b.tab == 0 { b.copying(w, mut v, wide - 28.0) } else { b.making(w, mut v, wide - 28.0) } }
+    gap(mut v, "g3", 10.0)
+    let words = if !w.vox { tr("Per copiare o creare voci serve VoxCPM2: scaricalo dalla pagina Modelli.", "Copying and creating voices needs VoxCPM2: download it from Models.") } else if w.busy && b.said.is_empty() { tr("Preparo la prova…", "Making the trial…") } else { b.said.clone() }
+    working(w, mut v, words, wide)
+    gap(mut v, "g4", 8.0)
+    v.row("over", ui.Box { h: px(30.0), align: .Center }) { mut v => title(mut v, "t", tr("LE TUE VOCI", "YOUR VOICES")) }
+    ruled(mut v, "l2")
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        if b.kept.is_empty() { nothing(mut v, "person.wave.2", tr("Qui compaiono le voci che salvi.", "The voices you save appear here.")) }
+        for i in 0..b.kept.len() {
+            let k = b.kept[i]
+            row(mut v, i) { mut v =>
+                heard_sign(w, mut v, k.path, k.name)
+                v.col("t", ui.Box { gap: 5.0 }) { mut v => say(mut v, "a", fit(k.name, 13.0, wide - 400.0), 13.0, STONE); say(mut v, "b", k.kind, 11.5, GREY) }
+                wave(mut v, "w", k.peaks, if w.playing == k.path { std.num.max(w.heard, 0.001f32) } else { 0.0 }, 180.0, 30.0)
+                press(mut v, "use", tr("Usa", "Use"), .Plain, w.vox, Msg.Use { name: k.name.clone() })
+                v.describe_label(tr("Usa ${k.name} per leggere", "Use ${k.name} to read"))
+                if k.own { sign(mut v, "bin", "trash", tr("Elimina ${k.name}…", "Delete ${k.name}…"), GREY, true, Msg.Bin { name: k.name.clone() }) } else { v.spacer("bin", px(34.0), px(34.0)) }
+            }
+        }
+        gap(mut v, "end", 20.0)
+    }
+}
+
+/// The button that plays a sound of this page.
+fn heard_sign(w: Win, mut v: ui.View<Msg>, path: str, name: str) needs { Metal } {
+    let on = w.playing == path
+    sign(mut v, "play", if on { "stop.fill" } else { "play.fill" }, if on { tr("Ferma", "Stop") } else { tr("Ascolta $name", "Play $name") }, GREEN, true, Msg.Play { path: path.clone(), id: path.clone() })
+}
+
+/// A sound to judge: its button and its drawing.
+fn heard_one(w: Win, mut v: ui.View<Msg>, key: str, t: Trial, name: str, wide: f32) needs { Metal } {
+    v.row(key, ui.Box { w: px(wide), h: px(36.0), gap: 6.0, align: .Center }) { mut v => heard_sign(w, mut v, t.path, name); wave(mut v, "w", t.peaks, if w.playing == t.path { std.num.max(w.heard, 0.001f32) } else { 0.0 }, wide - 44.0, 26.0) }
+}
+
+/// The panel that copies a voice.
+fn Booth.copying(b: Booth, w: Win, mut v: ui.View<Msg>, wide: f32) needs { Metal } {
+    let live = b.mic != 0
+    let can = w.vox && !b.reading
+    v.row("a", ui.Box { h: px(56.0), gap: 16.0, align: .Center }) { mut v =>
+        sign_box(mut v, "rec", if live { "stop.fill" } else { "mic.fill" }, if live { tr("Ferma", "Stop") } else { tr("Registra", "Record") }, NIGHT, .Some(if live { RED } else { GREEN }), 56.0, 20.0, can, Msg.Rec)
+        v.col("t", ui.Box { gap: 6.0 }) { mut v =>
+            say(mut v, "a", if live { tr("Ti ascolto · ${b.secs} s", "Listening · ${b.secs} s") } else { tr("Registra, o scegli un file", "Record, or choose a file") }, 15.0, STONE)
+            say(mut v, "b", if live { tr("Racconta la tua giornata con voce naturale.", "Tell about your day in a natural voice.") } else { tr("5-30 secondi, una voce sola, senza rumori.", "5 to 30 seconds, one person only, a quiet place.") }, 12.0, GREY)
+        }
+        if live { meter(mut v, "m", b.levels, 150.0, 36.0) } else if !b.strip.is_empty() { heard_one(w, mut v, "strip", b.strip[0], tr("la registrazione", "the recording"), 170.0) }
+        press(mut v, "file", tr("Scegli un file…", "Choose a file…"), .Plain, can && !live, Msg.File)
+    }
+    gap(mut v, "g1", 12.0)
+    v.row("b", ui.Box { h: px(96.0), gap: 14.0 }) { mut v =>
+        v.col("l", ui.Box { w: px(210.0), gap: 14.0 }) { mut v =>
+            entry_line(mut v, "name", tr("Nome della voce", "Name of the voice"), b.name, F_NAME, .Fill)
+            if b.echo_.is_empty() { say(mut v, "no", tr("Qui ascolti la prova.", "The trial plays here."), 12.0, DIM) } else { heard_one(w, mut v, "echo", b.echo_[0], tr("la prova", "the trial"), 210.0) }
+        }
+        let st = v.style(ui.Style { bg: .Some(ink(NIGHT)), border_w: 1.0, border: .Some(ink(LINE)), pad: ui.Insets.xy(14.0, 12.0) })
+        v.col("words", ui.Box { h: .Fill, style: st }) { mut v => if b.words.is_empty() { say(mut v, "hint", tr("Parole dette nella registrazione: le scrivo io, tu controllale.", "Words said in the recording: I write them, you check them."), 13.0, DIM) } }
+    }
+    gap(mut v, "g2", 12.0)
+    v.row("c", ui.Box { h: px(36.0), gap: 10.0 }) { mut v =>
+        let good = can && !b.strip.is_empty() && b.may && !live
+        tick(mut v, "may", tr("È la mia voce, o ho il permesso di chi parla", "It is my voice, or I have the speaker's permission"), b.may, Msg.May)
+        v.space()
+        if w.busy { press(mut v, "stop", tr("Ferma", "Stop"), .Plain, true, Msg.Stop) } else { press(mut v, "try", tr("Fai una prova", "Try it"), .Plain, good, Msg.Proof) }
+        press(mut v, "keep", tr("Salva", "Save"), .Main, good && !w.busy, Msg.Keep)
+    }
+}
+
+/// The panel that creates a voice.
+fn Booth.making(b: Booth, w: Win, mut v: ui.View<Msg>, wide: f32) needs { Metal } {
+    let sets: Vec<Vec<str>> = [
+        [tr("Donna o uomo", "Any person"), tr("Donna", "Woman"), tr("Uomo", "Man")]
+        [tr("Ogni età", "Any age"), tr("Bambino", "Child"), tr("Adolescente", "Teenager"), tr("Giovane", "Young"), tr("Mezza età", "Middle-aged"), tr("Anziano", "Elderly")]
+        [tr("Ogni tono", "Any pitch"), tr("Molto grave", "Very low"), tr("Grave", "Low"), tr("Medio", "Medium"), tr("Acuto", "High")]
+        [tr("Naturale", "Natural"), tr("Documentario", "Documentary"), tr("Racconto", "Storyteller"), tr("Allegra", "Cheerful"), tr("Calma", "Calm"), tr("Notiziario", "News"), tr("Misteriosa", "Mysterious"), tr("Sussurrata", "Whispered")]
+        [tr("Italiano", "Italian"), tr("Inglese USA", "American English"), tr("Inglese UK", "British English"), tr("Spagnolo", "Spanish"), tr("Francese", "French"), tr("Tedesco", "German"), tr("Portoghese", "Portuguese")]
+    ]
+    let calls = [tr("Donna o uomo", "Woman or man"), tr("Età", "Age"), tr("Tono", "Pitch"), tr("Stile", "Style"), tr("Lingua della prova", "Language of the trial")]
+    let wides = [138.0f32, 136.0, 130.0, 142.0, wide - 578.0]
+    v.row("a", ui.Box { h: px(36.0), gap: 8.0 }) { mut v => for i in 0..5u64 { choice(mut v, MAKING + i, calls[i], sets[i], w.sel[MAKING + i], w.open == MAKING + i, px(wides[i]), wides[i]) } }
+    gap(mut v, "g1", 12.0)
+    entry_line(mut v, "how", tr("Altri dettagli, se vuoi: roca, vellutata, da nonno che racconta fiabe…", "More details, if you like: raspy, velvety, a grandfather telling fairy tales…"), b.how, F_HOW, .Fill)
+    gap(mut v, "g2", 12.0)
+    let third = ((wide - 20.0) / 3.0).floor()
+    v.row("b", ui.Box { h: px(70.0), gap: 10.0 }) { mut v =>
+        for i in 0..3u64 {
+            let got = b.trial(i)
+            let on = b.best == i && got is .Some(_)
+            let st = v.style(ui.Style { bg: .Some(ink(NIGHT)), border_w: 1.0, border: .Some(ink(if on { GREEN } else { LINE })), pad: ui.Insets.xy(8.0, 5.0) })
+            v.col_ix(i, ui.Box { w: px(third), h: px(70.0), style: st }) { mut v =>
+                let id = v.scope_id().child("pick")
+                let bs = v.style(ui.Style { font: mono(12.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ink(if on { GREEN } else { GREY })), pad: ui.Insets.xy(4.0, 3.0), focus_for: id })
+                if got is .Some(t) {
+                    v.button_box("pick", if on { tr("Prova ${i + 1} · scelta", "Trial ${i + 1} · chosen") } else { tr("Prova ${i + 1} · scegli", "Trial ${i + 1} · choose") }, .Fill, px(22.0), bs, Msg.Best { at: i })
+                    v.describe_radio(on)
+                    heard_one(w, mut v, "s", t, tr("la prova ${i + 1}", "trial ${i + 1}"), third - 18.0)
+                } else { v.text("pick", tr("Prova ${i + 1}", "Trial ${i + 1}"), bs) }
+            }
+        }
+    }
+    gap(mut v, "g3", 12.0)
+    v.row("c", ui.Box { h: px(36.0), gap: 10.0 }) { mut v =>
+        entry_line(mut v, "title", tr("Nome della voce", "Name of the voice"), b.title, F_TITLE, px(230.0))
+        v.space()
+        if w.busy { press(mut v, "stop", tr("Ferma", "Stop"), .Plain, true, Msg.Stop) }
+        let have = b.trial(b.best) is .Some(_)
+        press(mut v, "make", if b.trials.is_empty() { tr("Crea 3 prove", "Make 3 trials") } else { tr("Altre 3 prove", "3 more trials") }, if have { .Plain } else { .Main }, w.vox && !w.busy, Msg.Make)
+        press(mut v, "save", tr("Salva la scelta", "Save the chosen one"), if have { .Main } else { .Plain }, have && !w.busy, Msg.Save)
+    }
+}
+
+/// The trial with this number, once it came.
+fn Booth.trial(b: Booth, i: u64) -> Option<Trial> { for t in b.trials { if t.path.ends_with("crea${i + 1}.wav") { return .Some(t.clone()) } }; .None }
+
+/// Reads again the voices on the disk.
+fn Booth.look(mut b: Booth, home: str, res: str) needs { Metal, std.sys.Fs } {
+    b.kept = kept_in("$home/voci", true)
+    b.kept.append_cloned(kept_in("$res/voci", false))
+}
+
+/// Starts recording a voice, or ends it and hands it over to the scribe.
+fn Booth.talk(mut b: Booth, x: Shared) needs { Metal, std.sys.Fs } {
+    let path = "${x.home}/prove/registrata.wav"
+    if b.mic != 0 {
+        let long = Metal.seconds(b.mic, sel(c"currentTime"))
+        let _ = Metal.m0(b.mic, sel(c"stop"))
+        Metal.free(b.mic)
+        b.mic = 0
+        if long < 1.0 { b.said = tr("Registrazione troppo corta.", "The recording is too short."); return }
+        b.take_in(path, x)
+        return
+    }
+    let may = mic()
+    if may == 1 || may == 2 { b.said = tr("Il microfono è bloccato: Impostazioni di Sistema, Privacy e sicurezza, Microfono, VoiceHub.", "The microphone is blocked: System Settings, Privacy & Security, Microphone, VoiceHub."); return }
+    let _ = std.sys.Fs.make_dir_all("${x.home}/prove") ?? ()
+    let r = record(path, 48000)
+    if r == 0 { b.said = tr("Non riesco a usare il microfono.", "Cannot use the microphone."); return }
+    if may == 0 {
+        // the first time the Mac asks for the permission: what is recorded meanwhile is nothing
+        let _ = Metal.m0(r, sel(c"stop"))
+        Metal.free(r)
+        b.said = tr("Dai il permesso al microfono, poi riprova.", "Allow the microphone, then try again.")
+        return
+    }
+    b.mic = r
+    b.secs = 0
+    b.levels = Vec.filled<f32>(22, 0.0)
+    b.said = ""
+}
+
+fn Booth.take_in(mut b: Booth, path: str, x: Shared) needs { Metal } {
+    b.reading = true
+    b.strip = []
+    b.echo_ = []
+    b.words.write("")
+    b.said = tr("Ascolto la registrazione e scrivo le parole…", "Listening to the recording and writing its words…")
+    x.talk.with { mut t => t.voice = path.clone() }
+}
+
+/// A name nobody has yet, from what was written or made up.
+fn Booth.free_name(b: Booth, written: str, other: str) -> str {
+    let n = tidy(written).replace("/", "-").replace(":", "-").trim().clone()
+    let given = !n.is_empty()
+    let i: u64 = 1
+    while !given && (n.is_empty() || b.has(n)) { n = "$other $i"; i += 1 }
+    n
+}
+
+fn Booth.has(b: Booth, n: str) -> bool { for k in b.kept { if k.name == n { return true } }; false }
+
+/// Keeps a sound and its words as a new voice. Gives back what went wrong, "" when all is well.
+fn Booth.store(b: Booth, home: str, from: str, n: str, words: str, kind: str, how: str) -> str needs { Metal, std.sys.Fs } {
+    if n.starts_with(".") { return tr("Il nome non può cominciare con un punto.", "The name cannot begin with a dot.") }
+    if b.has(n) || (std.sys.Fs.exists("$home/voci/$n.wav") ?? true) { return tr("C'è già una voce con questo nome: scegline un altro.", "There is already a voice with this name: choose another.") }
+    try {
+        std.sys.Fs.make_dir_all("$home/voci")?
+        std.sys.Fs.write_atomic("$home/voci/$n.txt", std.bytes.of_str(tidy(words).trim()))?
+        std.sys.Fs.write_atomic("$home/voci/$n.json", std.bytes.of_str("{\"kind\":\"$kind\",\"how\":\"${quoted(how)}\"}"))?
+        // the sound comes last: without it the voice does not exist
+        std.sys.Fs.write_atomic("$home/voci/$n.wav", std.sys.Fs.read(from)?)?
+        ""
+    } catch { std.sys.IoError { .. } => tr("Non riesco a salvare la voce: controlla lo spazio sul disco.", "Cannot save the voice: check the disk space.") }
+}
+
+/// Puts a voice in the Trash of the Mac, from where it can come back. A rehearsal leaves nothing there.
+fn bin_voice(home: str, n: str, real: bool) -> bool needs { Metal, std.sys.Fs } {
+    let files = Metal.m0(cls(c"NSFileManager"), sel(c"defaultManager"))
+    let ok = true
+    for e in ["wav", "txt", "json"] {
+        let path = "$home/voci/$n.$e"
+        if Metal.m1(files, sel(c"fileExistsAtPath:"), tx(path)) & 255 == 0 { continue }
+        if !real { let _ = std.sys.Fs.remove(path) ?? (); continue }
+        if Metal.m3(files, sel(c"trashItemAtURL:resultingItemURL:error:"), Metal.m1(cls(c"NSURL"), sel(c"fileURLWithPath:"), tx(path)), 0, 0) & 255 == 0 { ok = false }
+    }
+    ok
+}
+
+/// What the page asks of the window after a click: jobs for the engine, voices to read again, or to stop.
+struct Wish { jobs: Vec<Job>, again: bool, halt: bool }
+
+/// Does what the person asked on this page.
+fn Booth.act(mut b: Booth, move m: Msg, sel: [u64], busy: bool, x: Shared) -> Wish needs { Metal, std.sys.Fs } {
+    let w = Wish { jobs: [], again: false, halt: false }
+    let turn = x.watch.turn.load(.Acquire)
+    match move m {
+        .Tab { at } => { b.tab = at; b.said = "" }
+        .Rec => b.talk(x)
+        .May => b.may = !b.may
+        .Best { at } => b.best = at
+        .File => { let path = if x.probe.is_empty() { choose_file(tr("Scegli un audio o un video dove parla una sola persona, senza musica.", "Choose a sound or a film where only one person talks, without music.")) } else { "${x.probe}/nuova.m4a" }; if !path.is_empty() { b.take_in(path, x) } }
+        .Proof => {
+            if busy { w.halt = true; return w }
+            b.asked += 1
+            b.said = ""
+            let words = b.words.words().trim().clone()
+            w.jobs.push(Job { text: TRIALS[language_of(words)].clone(), own: "", voice: "", wav: std.sys.Fs.read("${x.home}/prove/voce.wav") ?? [], script: words, steps: 16, cfg: 2.0, seed: 21 + b.asked, turn, lines: true, how: "", to: "${x.home}/prove/copia.wav" })
+        }
+        .Make => {
+            if busy { w.halt = true; return w }
+            let said = meaning_of(b.how.value)
+            let how = direction(sel[MAKING], sel[MAKING + 1], sel[MAKING + 2], sel[MAKING + 3], sel[MAKING + 4], said.said)
+            b.said = if said.lost.is_empty() { "" } else { tr("Non ho capito: ${said.lost}. Prova con altre parole.", "Not understood: ${said.lost}. Try other words.") }
+            b.tongue = sel[MAKING + 4]
+            b.recipe = how.clone()
+            b.trials = []
+            b.best = 0
+            for i in 0..3u64 {
+                w.jobs.push(Job { text: TRIALS[b.tongue].clone(), own: "", voice: how.clone(), wav: [], script: "", steps: 16, cfg: 2.0, seed: if b.again < 6 { SEEDS[b.again] } else { 100 + b.again }, turn, lines: true, how: how.clone(), to: "${x.home}/prove/crea${i + 1}.wav" })
+                b.again += 1
+            }
+        }
+        .Keep => {
+            let n = b.free_name(b.name.value, tr("Voce copiata", "Copied voice"))
+            let bad = b.store(x.home, "${x.home}/prove/voce.wav", n, b.words.words(), "copiata", "")
+            b.said = if bad.is_empty() { tr("Voce salvata: $n", "Voice saved: $n") } else { bad.clone() }
+            if bad.is_empty() { w.again = true; b.strip = []; b.echo_ = []; b.name.set(""); b.words.write(""); b.may = false }
+        }
+        .Save => {
+            if b.trial(b.best) is .Some(t) {
+                let n = b.free_name(b.title.value, tr("Voce creata", "Created voice"))
+                let bad = b.store(x.home, t.path, n, TRIALS[b.tongue], "creata", b.recipe)
+                b.said = if bad.is_empty() { tr("Voce salvata: $n", "Voice saved: $n") } else { bad.clone() }
+                if bad.is_empty() { w.again = true; b.title.set("") }
+            }
+        }
+        _ => {}
+    }
+    w
+}
+
+/// Keeps the page as the others left things.
+fn Booth.refresh(mut b: Booth, x: Shared, come: Vec<Trial>, sorry: str) needs { Metal, std.sys.Fs } {
+    let ready: Vec<Sample> = []
+    x.talk.with { mut t => { ready.append_cloned(t.sample); t.sample = [] } }
+    if !ready.is_empty() {
+        let s = ready[0].clone()
+        b.reading = false
+        b.said = if !s.bad.is_empty() { s.bad.clone() } else if !s.warn.is_empty() { s.warn.clone() } else if s.words.is_empty() { tr("Scrivi tu le parole della registrazione: la voce verrà più simile.", "Write the words of the recording yourself: the voice will be closer.") } else { tr("Controlla le parole, poi fai una prova.", "Check the words, then try it.") }
+        if s.bad.is_empty() {
+            b.words.write(s.words)
+            b.strip = [Trial { path: "${x.home}/prove/voce.wav", peaks: s.peaks.clone(), secs: s.secs }]
+        }
+        // the recording itself is not kept: only the stretch chosen from it
+        let _ = std.sys.Fs.remove("${x.home}/prove/registrata.wav") ?? ()
+    }
+    if !sorry.is_empty() { b.said = sorry.clone() }
+    for c in come {
+        if c.path.ends_with("copia.wav") { b.echo_ = [c.clone()]; b.said = tr("Ecco la prova: se ti convince, salva la voce.", "Here is the trial: if you like it, save the voice.") }
+        else { b.trials.push(c.clone()) }
+    }
+    if b.mic != 0 {
+        push_level(mut b.levels, loudness(b.mic).to_f32())
+        b.secs = Metal.seconds(b.mic, sel(c"currentTime")).to_u64()
+        // half a minute is all the model listens to
+        if b.secs >= 29 { b.talk(x) }
+    }
+}
+
+/// The newest loudness comes in on the right.
+fn push_level(mut past: Vec<f32>, level: f32) { for i in 0..past.len() - 1 { past[i] = past[i + 1] }; let n = past.len(); past[n - 1] = level }

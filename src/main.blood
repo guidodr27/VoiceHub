@@ -1,0 +1,219 @@
+namespace voce
+
+fn line(s: str) needs { Metal } {
+    let _ = Metal.say(1, s, s.len())
+    let _ = Metal.say(1, "\n", 1)
+}
+
+fn secs(t: f64) -> str { let c = (t * 100.0 + 0.5).to_u64(); "${c / 100}.${c / 10 % 10}${c % 10}" }
+
+/// A voice to copy: its sound as sketches padded on the right and on the left, and what it says.
+struct Voice { right: Vec<f32>, left: Vec<f32>, text: str }
+
+struct Engine { g: Gpu, words: Words, coder: Coder, m: Model }
+
+fn Engine.open(dir: str) -> Engine needs { Metal, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let g = Gpu.open()?
+    Engine { g, words: Words.open("$dir/tokenizer.json")?, coder: Coder.open(g, "$dir/audiovae.pth", true)?, m: Model.open(g, dir)? }
+}
+
+/// Without words the voice lends its colour only; with them the model goes on from where it stopped.
+fn Engine.listen(e: Engine, wav: [u8], text: str) -> Voice needs { Metal } fails { std.Malformed } {
+    let x = resample(read_wav(wav)?, 16000)
+    // the model listens to 30 seconds at most; the words then no longer match, so they are dropped
+    let cut = x.len() > 480000
+    if cut { x.truncate(480000) }
+    let pad = (2560 - x.len() % 2560) % 2560
+    let quiet = Vec.filled<f32>(pad, 0.0)
+    let r = x.clone()
+    r.append_copy(quiet)
+    let mute = cut || text.is_empty()
+    let l = quiet.clone()
+    l.append_copy(x)
+    Voice { right: e.coder.encode(r), left: if mute { [] } else { e.coder.encode(l) }, text: if mute { "" } else { text.clone() } }
+}
+
+/// What came out, and how long each part took.
+struct Take { x: Vec<f32>, z: Vec<f32>, pieces: u64, first: f64, loop_: f64 }
+
+fn Engine.say(e: Engine, f: Flow, v: Voice, said: str, seed: u64, cfg: f32, move noise: Vec<f32>, watch: Watch, mine: u64) -> Take needs { Metal, std.sys.Clock } fails { std.Malformed } {
+    let text = tidy(said)
+    let own = e.words.cut(text).len()
+    let all = e.words.cut(tidy("${v.text}$text"))
+    let long: u64 = 0
+    for _c in said.chars() { long += 1 }
+    let used = all.len() + (v.right.len() + v.left.len()) / 256 + 8
+    // text that leaves no room to be said is refused
+    if used + 64 > LONGEST { fail std.Malformed { at: LONGEST } }
+    let max = std.num.min(std.num.min(own * 6 + 10, std.num.max(256, long * 6)), LONGEST - used)
+    let r = std.rand.seeded(seed)
+    while noise.len() < max * 256 { noise.push(r.normal_f32()) }
+    let s = e.m.speak(f, Order { voice_start: v.right.clone(), voice_end: v.left.clone(), words: all, max, cfg, noise }, watch, mine)
+    Take { x: e.coder.decode(s.z, s.skip), z: s.z.clone(), pieces: s.pieces, first: s.first, loop_: s.loop_ }
+}
+
+fn floats(raw: [u8]) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 0..raw.len() / 4 { v.push(std.f32.from_bits(le(raw, i * 4, 4).to_u32())) }
+    v
+}
+
+/// voce --pulisci MODEL.gguf ORDERS.txt TEXTS.txt: tidies each line, with the time taken.
+fn tidy_all(a: [str]) needs { Metal, std.sys.Host } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let t0 = std.sys.Clock.now()
+    let e = Editor.open(Gpu.open()?, a[1])?
+    let t1 = std.sys.Clock.now()
+    let orders = std.sys.Fs.read_text(a[2])?
+    e.learn(orders)
+    line("ready in ${(t1 - t0) / 1000000} ms, ordini letti in ${(std.sys.Clock.now() - t1) / 1000000} ms (${e.base_n} pezzi)")
+    for text in std.sys.Fs.read_text(a[3])?.lines() {
+        if std.sys.Env.var("VOCE_PEZZI").is_some() { let q = ""; for i in e.cut(text) { q.push("$i ") }; line("PEZZI $q") }
+        let t2 = std.sys.Clock.now()
+        let out = e.tidy(text)
+        line("${(std.sys.Clock.now() - t2) / 1000000} ms\t$out")
+    }
+}
+
+/// voce --inventa MODEL JOBS: as below, without a voice to copy: the words may start with "(how the voice is)".
+fn invent(a: [str]) needs { Metal, std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound, std.Overflow } {
+    let e = Engine.open(a[1])?
+    let flow = e.m.flow(16)
+    let v = Voice { right: [], left: [], text: "" }
+    let watch = Watch.new()
+    for job in std.sys.Fs.read_text(a[2])?.lines() {
+        let p = job.split("\t")
+        if p.len() < 3 { continue }
+        std.sys.Fs.write(p[1], wav16(trimmed(e.say(flow, v, p[2], std.num.parse_u64(p[0])?, 2.0, [], watch, NEVER)?.x), 48000))?
+    }
+}
+
+/// voce --suoni FOLDER TEXTS.txt: how each line sounds; with "=" as the text, how often the guess for a known word is right.
+fn signs_all(a: [str]) needs { Metal, std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let t0 = std.sys.Clock.now()
+    let m = Sounds.open(a[1])?
+    std.sys.Stdio.eprintln("ready in ${(std.sys.Clock.now() - t0) / 1000000} ms")
+    if a[2] == "=" {
+        let t1 = std.sys.Clock.now()
+        m.study()
+        line("studio ${(std.sys.Clock.now() - t1) / 1000000} ms, ${m.spell.len()} lettere")
+        return
+    }
+    for l in std.text.from_utf8_lossy(std.sys.Fs.read(a[2])?).lines() { let t1 = std.sys.Clock.now(); let s = m.signs(l)?; line(s); std.sys.Stdio.eprintln("${(std.sys.Clock.now() - t1) / 1000} us") }
+}
+
+/// voce --kokoro FOLDER VOICE SIGNS.txt OUT: reads lines of signs, one sound file of plain numbers each.
+fn kokoro_all(a: [str]) needs { Metal, std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let t0 = std.sys.Clock.now()
+    let e = Kokoro.open(Gpu.open()?, "${a[1]}/modello.safetensors")?
+    let v = read_voice("${a[1]}/voci/${a[2]}.safetensors")?
+    line("ready in ${(std.sys.Clock.now() - t0) / 1000000} ms")
+    let all = std.text.from_utf8_lossy(std.sys.Fs.read(a[3])?).lines()
+    for round in 0..2u64 {
+        let at: u64 = 0
+        for l in all {
+            let t1 = std.sys.Clock.now()
+            let x = e.say(l, v, 1.0)
+            if round == 1 { line("$at\t${(std.sys.Clock.now() - t1) / 1000} us\t${x.len()}"); std.sys.Fs.write("${a[4]}_$at.f32", raw_floats(x))? }
+            at += 1
+        }
+    }
+}
+
+fn raw_floats(x: [f32]) -> Vec<u8> { let o: Vec<u8> = Vec.with_capacity<u8>(x.len() * 4); for v in x { let b = v.to_bits(); for k in 0..4u32 { o.push(((b >> (k * 8)) & 255).to_u8()) } }; o }
+
+/// voce --whisper MODEL.bin LANGUAGE|- SOUND...: the same with Whisper; VOCE_INTERO listens to the full half minute.
+fn whisper_all(a: [str]) needs { Metal, std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.sys.Clock.now()
+    let e = Whisper.open(Gpu.open()?, a[1])?
+    line("ready in ${(std.sys.Clock.now() - t0) / 1000000} ms")
+    let whole = std.sys.Env.var("VOCE_INTERO").is_some()
+    for i in 3..a.len() {
+        let raw = std.sys.Fs.read(a[i])?
+        let x = if a[i].ends_with(".f32") { floats(raw) } else { resample(read_wav(raw)?, 16000) }
+        let t1 = std.sys.Clock.now()
+        let words = if whole { e.part(x, a[2], true) } else { e.write(x, a[2]) }
+        line("${a[i]}\t${(std.sys.Clock.now() - t1) / 1000000} ms\t$words")
+    }
+}
+
+/// voce --ascolta MODEL SOUND...: writes the words of each sound (WAV, or .f32 at 16 kHz), with the time taken.
+fn listen_all(a: [str]) needs { Metal, std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let t0 = std.sys.Clock.now()
+    let e = Ear.open(Gpu.open()?, a[1])?
+    line("ready in ${secs((std.sys.Clock.now() - t0).to_f64() / 1.0e9)} s")
+    for i in 2..a.len() {
+        let raw = std.sys.Fs.read(a[i])?
+        let x = if a[i].ends_with(".f32") { floats(raw) } else { resample(read_wav(raw)?, 16000) }
+        let t1 = std.sys.Clock.now()
+        if std.sys.Env.var("VOCE_PROVA") is .Some(d) {
+            let b = hear(x, e.bank)
+            let t2 = std.sys.Clock.now()
+            let s = e.grasp(b)
+            let t4 = std.sys.Clock.now()
+            let n = e.spell(s).len()
+            let t5 = std.sys.Clock.now()
+            std.sys.Fs.write("$d/fasce.wav", wav_bytes(b))?
+            std.sys.Fs.write("$d/capito.wav", wav_bytes(s))?
+            line("TEMPI fasce ${(t2 - t1) / 1000} us, rete ${(t4 - t2) / 1000} us, $n pezzi ${(t5 - t4) / 1000} us, suono ${x.len() / 16} ms")
+        }
+        let t3 = std.sys.Clock.now()
+        let words = e.write(x)
+        line("${a[i]}\t${(std.sys.Clock.now() - t3) / 1000000} ms\t$words")
+    }
+}
+
+/// voce MODEL REF.wav REF.txt JOBS [STEPS] [CFG]: every line of JOBS is seed, TAB, file to write, TAB, words to say.
+/// voce: the window, which also answers scripts at http://localhost:3901/generate.
+/// voce --servizio MODEL: answers VoiceStudio's requests on standard input.
+/// What the page of voices thinks of some recordings (a .wav) and of some directions (anything else).
+fn sample_all(a: Vec<str>) needs { Metal, std.sys.Fs } {
+    for f in a[1..a.len()] {
+        if !f.ends_with(".wav") { let m = meaning_of(f); line("$f => ${m.said} | not understood: ${m.lost}"); continue }
+        try { let s = best_part(resample(read_wav(std.sys.Fs.read(f)?)?, 24000)); let n = f.split("/"); line("${n[n.len() - 1]}: ${tenth(s.secs)} s | ${s.warn} | ${s.bad}") } catch { std.Malformed { .. } => line("$f: cannot be read"), std.sys.IoError { .. } => line("$f: cannot be opened") }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound, std.Overflow } {
+    provide { std.sys.Host, Metal } {
+        let a = std.os.args()
+        if a.len() == 2 && a[0] == "--servizio" { serve(a[1])?; return }
+        // opened from the Finder, or by its name alone
+        if a.len() == 0 || a[0] == "--app" { provide { std.tasks.PoolTasks, ui.WindowHost } { studio() }; return }
+        if a.len() >= 3 && a[0] == "--ascolta" { listen_all(a)?; return }
+        if a.len() >= 2 && a[0] == "--campione" { sample_all(a); return }
+        if a.len() == 3 && a[0] == "--inventa" { invent(a)?; return }
+        if a.len() == 3 && a[0] == "--suoni" { signs_all(a)?; return }
+        if a.len() == 5 && a[0] == "--kokoro" { kokoro_all(a)?; return }
+        if a.len() >= 4 && a[0] == "--whisper" { whisper_all(a)?; return }
+        if a.len() == 4 && a[0] == "--pulisci" { tidy_all(a)?; return }
+        if a.len() < 4 { stop("use: voce MODEL REF.wav REF.txt JOBS [STEPS] [CFG], or voce --servizio MODEL") }
+        let t0 = std.sys.Clock.now()
+        let e = Engine.open(a[0])?
+        let steps = if a.len() > 4 { std.num.parse_u64(a[4])? } else { 16 }
+        let cfg = if a.len() > 5 { std.num.parse_f64(a[5])?.to_f32() } else { 2.0 }
+        let flow = e.m.flow(steps)
+        let v = e.listen(std.sys.Fs.read(a[1])?, std.sys.Fs.read_text(a[2])?.trim())?
+        line("ready in ${secs((std.sys.Clock.now() - t0).to_f64() / 1.0e9)} s")
+        // tests hand in the numbers of the original: its noise and its reading of the voice
+        let noise: Vec<f32> = []
+        let proof = std.sys.Env.var("VOCE_PROVA")
+        if proof is .Some(d) {
+            noise = floats(std.sys.Fs.read("$d/rumore.raw")?)
+            for f in std.sys.Fs.read_text("$d/frasi.txt")?.lines() { let q = ""; for id in e.words.cut(f) { q.push("$id ") }; line("PARTI $q") }
+            let feat = floats(std.sys.Fs.read("$d/feat.raw")?)
+            let k = feat.len() / 2
+            v = Voice { right: feat.slice(0, k), left: feat.slice(k, k * 2), text: v.text.clone() }
+        }
+        let watch = Watch.new()
+        for job in std.sys.Fs.read_text(a[3])?.lines() {
+            let p = job.split("\t")
+            if p.len() < 3 { continue }
+            let t1 = std.sys.Clock.now()
+            let s = e.say(flow, v, p[2], std.num.parse_u64(p[0])?, cfg, noise.clone(), watch, NEVER)?
+            std.sys.Fs.write(p[1], wav_bytes(s.x))?
+            if proof is .Some(d) { std.sys.Fs.write("$d/bozza.wav", wav_bytes(s.z))? }
+            let took = (std.sys.Clock.now() - t1).to_f64() / 1.0e9
+            line("${p[1]}: ${secs(took)} s for ${secs(s.x.len().to_f64() / 48000.0)} s of voice (first ${secs(s.first)}, ${s.pieces} pieces ${secs(s.loop_)})")
+        }
+    }
+}

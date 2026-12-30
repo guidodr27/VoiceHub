@@ -1,0 +1,126 @@
+namespace voce
+
+const PORT: u16 = 3901
+/// The largest request: about five minutes of a reference voice.
+const MOST: u64 = 67108864
+
+struct Ask { verb: str, path: str, head: str, body: Vec<u8> }
+
+/// The value of a header, "" when absent. Names are compared without regard to capitals.
+fn header(head: str, name: str) -> str {
+    for l in head.split("\r\n") {
+        let k = l.find(":") ?? 0
+        if k > 0 && l[0..k].trim().lower() == name { return l[k + 1..l.len()].trim().clone() }
+    }
+    ""
+}
+
+fn spot(b: [u8], from: u64, what: str) -> u64 { std.bytes.find(b, from, b.len(), std.bytes.of_str(what)) }
+
+/// Reads one whole request.
+fn read_ask(fd: std.os.Fd) -> Ask needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let got = std.bytes.Bytes.new()
+    let end: u64 = 0
+    while end == 0 {
+        if got.len() > 65536 || std.sys.Net.recv(fd, mut got)? == 0 { fail std.Malformed { at: got.len() } }
+        let k = spot(got.view_of(), 0, "\r\n\r\n")
+        if k < got.len() { end = k }
+    }
+    let head = std.text.from_utf8_slice(got.view_range(0, end))?
+    let first = head.split("\r\n")[0].split(" ")
+    if first.len() < 2 { fail std.Malformed { at: 0 } }
+    let size = std.num.parse_u64(header(head, "content-length")) ?? 0
+    if size > MOST { fail std.Malformed { at: size } }
+    while got.len() < end + 4 + size { if std.sys.Net.recv(fd, mut got)? == 0 { fail std.Malformed { at: got.len() } } }
+    Ask { verb: first[0].clone(), path: first[1].clone(), head, body: got.view_range(end + 4, end + 4 + size).to_vec() }
+}
+
+/// The fields of a form with files, by name.
+fn form(a: Ask) -> Map<str, Vec<u8>> fails { std.Malformed } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    let kind = header(a.head, "content-type")
+    let k = kind.find("boundary=") ?? kind.len()
+    if k == kind.len() { fail std.Malformed { at: 0 } }
+    let raw: str = kind[k + 9..kind.len()].clone()
+    let edge = raw.replace("\"", "")
+    let mark = "--$edge"
+    let b = a.body
+    let at = spot(b, 0, mark)
+    while at < b.len() {
+        let from = at + mark.len() + 2
+        let split = spot(b, std.num.min(from, b.len()), "\r\n\r\n")
+        if split >= b.len() { break }
+        let next = spot(b, split, "\r\n$mark")
+        let head = std.text.from_utf8_slice(b[from..split])?
+        let n = head.find(" name=\"") ?? head.len()
+        if n < head.len() && next < b.len() {
+            let rest = head[n + 7..head.len()].clone()
+            out.insert(rest[0..rest.find("\"") ?? 0].clone(), b[split + 4..next].to_vec())
+        }
+        at = if next < b.len() { next + 2 } else { next }
+    }
+    out
+}
+
+fn give(fd: std.os.Fd, code: str, kind: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $code\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"))?
+    std.sys.Net.send(fd, body)?
+}
+
+fn refuse_ask(fd: std.os.Fd, code: str, why: str) needs { std.sys.Net } fails { std.sys.IoError } { give(fd, code, "application/json", std.bytes.of_str("{\"detail\":\"${quoted(why)}\"}"))? }
+
+fn word_in(f: Map<str, Vec<u8>>, name: str) -> str { std.text.from_utf8_lossy(f.lookup(name) ?? []) }
+
+/// The request as a job, with the same fields VoiceStudio reads.
+fn job_of(a: Ask, own: str) -> Job needs { std.sys.Clock } fails { std.Malformed } {
+    let f = form(a)?
+    let some_seed = std.sys.Clock.now() % 1000000007
+    Job {
+        text: word_in(f, "text"), own: own.clone(), voice: "", wav: f.lookup("ref_audio") ?? [], script: word_in(f, "ref_text").trim().clone()
+        steps: std.num.clamp(std.num.parse_u64(word_in(f, "num_step")) ?? 16, 2, 64)
+        cfg: (std.num.parse_f64(word_in(f, "guidance_scale")) ?? 2.0).to_f32()
+        seed: std.num.parse_u64(word_in(f, "seed")) ?? some_seed, turn: NEVER, lines: false, how: "", to: ""
+    }
+}
+
+/// Web pages must not be able to use the engine: they always say where they come from, scripts do not.
+fn from_page(a: Ask) -> bool {
+    let host = header(a.head, "host")
+    let name = host[0..host.find(":") ?? host.len()].clone()
+    !header(a.head, "origin").is_empty() || (name != "localhost" && name != "127.0.0.1")
+}
+
+fn attend_one(fd: std.os.Fd, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, res: str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.tasks.Timeout } {
+    // whoever connects and says nothing must not keep the others waiting
+    let a = with_timeout(std.time.seconds(20)) { read_ask(fd)? }
+    if from_page(a) { refuse_ask(fd, "403 Forbidden", "only programs on this Mac")?; return }
+    if a.verb == "GET" && a.path == "/health" { give(fd, "200 OK", "application/json", std.bytes.of_str("{\"status\":\"ok\",\"engine\":\"voxcpm2\"}"))?; return }
+    if a.verb != "POST" || a.path != "/generate" { refuse_ask(fd, "404 Not Found", "esistono solo /health e /generate")?; return }
+    let engine = word_in(form(a)?, "engine")
+    let own = ""
+    if engine == "kokoro" {
+        let v = word_in(form(a)?, "voice")
+        if v.is_empty() { v = "af_heart" }
+        // only the name of a voice, never a path
+        for i in 0..v.len() { if !is_small(v.byte(i)) && v.byte(i) != 95 { refuse_ask(fd, "400 Bad Request", "unknown voice")?; return } }
+        own = "$res/kokoro/voci/$v.safetensors"
+    } else if !engine.is_empty() && engine != "voxcpm2" { refuse_ask(fd, "400 Bad Request", "engines: voxcpm2, kokoro")?; return }
+    let _ = jobs.send(job_of(a, own)?)
+    match try { replies.recv()? } catch { std.sync.ChannelClosed => .Refused { why: "chiuso" } } {
+        .Sound { wav } => give(fd, "200 OK", "audio/wav", wav)?
+        .Refused { why } => refuse_ask(fd, "422 Unprocessable Entity", why)?
+    }
+}
+
+/// Answers the scripts of this Mac, one request at a time: there is only one card.
+fn listen(jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, board: std.sync.Mutex<Board>, res: str) needs { Metal, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        while true {
+            let fd = std.sys.Net.accept(door)?
+            try { attend_one(fd, jobs, replies, res)? } catch { _ => { refuse_ask(fd, "400 Bad Request", "unreadable request") ?? () } }
+            std.sys.Net.close_quiet(move fd)
+        }
+    } catch { std.sys.IoError { .. } => board.with { mut b => b.note = tr("Gli script non possono collegarsi: la porta $PORT è occupata.", "Scripts cannot connect: port $PORT is taken.") } }
+}

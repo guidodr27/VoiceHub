@@ -1,0 +1,473 @@
+namespace voce
+
+/// Something dictated: when, how long the talking was, and the words.
+struct Said { when: str, secs: f64, text: str }
+
+/// What the window and the scribe tell each other. `ask` is one of "", "inizia", "basta", "svuota", "file PATH".
+/// `voice` is a recording to get ready to be copied, that comes back in `sample`.
+/// `ear` is the model that listens (0 Orukeet, 1 Whisper) and `tongue` its language, "" to find out by itself.
+struct Talk { ear: u64, tongue: str, level: f64, able: bool, turn: u64, key: u64, clean: bool, ask: str, said: Vec<Said>, fresh: bool, note: str, live: bool, ready: bool, voice: str, sample: Vec<Sample> }
+
+/// The keys one can hold to talk, as the keyboard numbers them; 0 is none.
+const KEYS: [u64; 4] = [63, 61, 54, 0]
+const FN_KEY: u64 = 63
+const ESC: u64 = 53
+/// The app that taught us this, which may be open on the same key.
+const RIVAL: str = "com.gizmolabs.openwhispr"
+/// How long a held key is a mistake and not talking, and the longest talk kept.
+const SLIP: u64 = 300000000
+const LONG_TALK: u64 = 1200000000000
+
+fn down(key: u64) -> bool needs { Metal } { Metal.key_state(0, key.to_u16()) & 255 != 0 }
+
+/// The key as the scribe sees it. A rehearsal cannot press keys: there a file stands for the finger.
+fn Scribe.held(s: Scribe, key: u64) -> bool needs { Metal, std.sys.Fs } { key != 0 && if s.probe.is_empty() { down(key) } else { std.sys.Fs.exists("${s.probe}/tasto") ?? false } }
+
+/// The small sign at the bottom of the screen that says the Mac is listening.
+@derive(Copy)
+struct Sign { panel: u64, words: u64, seat: u64 }
+
+fn Sign.open() -> Sign needs { Metal } {
+    let _ = Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication"))
+    // no frame, and it never takes the keyboard from the app one is writing in
+    let p = Metal.window(Metal.m0(cls(c"NSPanel"), sel(c"alloc")), sel(c"initWithContentRect:styleMask:backing:defer:"), Rect { x: 0.0, y: 0.0, w: 176.0, h: 40.0 }, 128, 2, 0)
+    let _ = Metal.m1(p, sel(c"setLevel:"), 25)
+    let _ = Metal.m1(p, sel(c"setOpaque:"), 0)
+    let _ = Metal.m1(p, sel(c"setBackgroundColor:"), Metal.m0(cls(c"NSColor"), sel(c"clearColor")))
+    let _ = Metal.m1(p, sel(c"setIgnoresMouseEvents:"), 1)
+    let _ = Metal.m1(p, sel(c"setHidesOnDeactivate:"), 0)
+    // on every desktop, over full screen apps too
+    let _ = Metal.m1(p, sel(c"setCollectionBehavior:"), 257)
+    let back = Metal.framed(Metal.m0(cls(c"NSBox"), sel(c"alloc")), sel(c"initWithFrame:"), Rect { x: 0.0, y: 0.0, w: 176.0, h: 40.0 })
+    let _ = Metal.m1(back, sel(c"setBoxType:"), 4)
+    let _ = Metal.m1(back, sel(c"setTitlePosition:"), 0)
+    let _ = Metal.real(back, sel(c"setCornerRadius:"), 3.0)
+    let _ = Metal.real(back, sel(c"setBorderWidth:"), 0.0)
+    let _ = Metal.m1(back, sel(c"setFillColor:"), paint(NIGHT))
+    let v = Metal.m0(p, sel(c"contentView"))
+    put(v, back, Rect { x: 0.0, y: 0.0, w: 176.0, h: 40.0 }, 18)
+    put(v, picture(symbol("mic.fill", 14.0), paint(GREEN)), Rect { x: 14.0, y: 10.0, w: 20.0, h: 20.0 }, 0)
+    let words = Metal.m1(cls(c"NSTextField"), sel(c"labelWithString:"), tx(""))
+    let _ = Metal.m1(words, sel(c"setFont:"), Metal.two(cls(c"NSFont"), sel(c"monospacedSystemFontOfSize:weight:"), 13.0, 0.0))
+    let _ = Metal.m1(words, sel(c"setTextColor:"), paint(STONE))
+    put(v, words, Rect { x: 42.0, y: 11.0, w: 122.0, h: 18.0 }, 0)
+    Sign { panel: p, words, seat: v }
+}
+
+/// Keeps the sign at the bottom centre of the screen in use. For the window's thread.
+fn Sign.place(s: Sign) needs { Metal } {
+    let screen = Metal.m0(cls(c"NSScreen"), sel(c"mainScreen"))
+    if screen == 0 { return }
+    let r = Metal.frame(screen, sel(c"visibleFrame"))
+    let _ = Metal.pair(s.panel, sel(c"setFrameOrigin:"), Pair { x: r.x + (r.w - 176.0) / 2.0, y: r.y + 28.0 })
+}
+
+/// Shows some words (a space leaves the room to the bars), or goes away with none. Any thread may ask: the window's one does it.
+fn Sign.show(s: Sign, words: str) needs { Metal } {
+    let on = sel(c"performSelectorOnMainThread:withObject:waitUntilDone:")
+    if words.is_empty() { let _ = Metal.m3(s.panel, on, sel(c"orderOut:"), 0, 0); return }
+    let _ = Metal.m3(s.words, on, sel(c"setStringValue:"), tx(words), 0)
+    let _ = Metal.m3(s.panel, on, sel(c"orderFrontRegardless"), 0, 0)
+}
+
+/// 0 not asked yet, 1 and 2 refused, 3 given.
+fn mic() -> u64 needs { Metal } { Metal.m1(cls(c"AVCaptureDevice"), sel(c"authorizationStatusForMediaType:"), tx("soun")) }
+
+/// Starts recording into `path`, one channel. 0 when it cannot.
+fn record(path: str, rate: u64) -> u64 needs { Metal } {
+    let how = Metal.m0(cls(c"NSMutableDictionary"), sel(c"dictionary"))
+    let set = sel(c"setObject:forKey:")
+    let num = cls(c"NSNumber")
+    let whole = sel(c"numberWithUnsignedLongLong:")
+    let _ = Metal.m2(how, set, Metal.m1(num, whole, 1819304813), tx("AVFormatIDKey"))
+    let _ = Metal.m2(how, set, Metal.real(num, sel(c"numberWithDouble:"), rate.to_f64()), tx("AVSampleRateKey"))
+    let _ = Metal.m2(how, set, Metal.m1(num, whole, 1), tx("AVNumberOfChannelsKey"))
+    let _ = Metal.m2(how, set, Metal.m1(num, whole, 16), tx("AVLinearPCMBitDepthKey"))
+    let err: u64 = 0
+    let r = Metal.fail_text(Metal.m0(cls(c"AVAudioRecorder"), sel(c"alloc")), sel(c"initWithURL:settings:error:"), Metal.m1(cls(c"NSURL"), sel(c"fileURLWithPath:"), tx(path)), how, mut err)
+    if r == 0 { return 0 }
+    let _ = Metal.m1(r, sel(c"setMeteringEnabled:"), 1)
+    if Metal.m0(r, sel(c"record")) & 255 == 0 { Metal.free(r); return 0 }
+    r
+}
+
+/// How loud it is now, from 0 to 1.
+fn loudness(rec: u64) -> f64 needs { Metal } {
+    let _ = Metal.m0(rec, sel(c"updateMeters"))
+    std.num.clamp((Metal.loud(rec, sel(c"averagePowerForChannel:"), 0).to_f64() + 50.0) / 42.0, 0.0, 1.0)
+}
+
+/// What was on the clipboard, to put it back after pasting.
+struct Aside { items: u64, count: u64, due: u64 }
+
+fn clip(probe: str) -> u64 needs { Metal } {
+    let c = cls(c"NSPasteboard")
+    if probe.is_empty() { Metal.m0(c, sel(c"generalPasteboard")) } else { Metal.m1(c, sel(c"pasteboardWithName:"), tx("voicehub.prova")) }
+}
+
+/// A copy of everything on the clipboard, that is ours to free.
+fn set_aside(board: u64) -> u64 needs { Metal } {
+    let out = Metal.m0(Metal.m0(cls(c"NSMutableArray"), sel(c"alloc")), sel(c"init"))
+    let items = Metal.m0(board, sel(c"pasteboardItems"))
+    for i in 0..Metal.m0(items, sel(c"count")) {
+        let old = Metal.m1(items, sel(c"objectAtIndex:"), i)
+        let copy = Metal.m0(Metal.m0(cls(c"NSPasteboardItem"), sel(c"alloc")), sel(c"init"))
+        let types = Metal.m0(old, sel(c"types"))
+        for k in 0..Metal.m0(types, sel(c"count")) {
+            let t = Metal.m1(types, sel(c"objectAtIndex:"), k)
+            let d = Metal.m1(old, sel(c"dataForType:"), t)
+            if d != 0 { let _ = Metal.m2(copy, sel(c"setData:forType:"), d, t) }
+        }
+        let _ = Metal.m1(out, sel(c"addObject:"), copy)
+        Metal.free(copy)
+    }
+    out
+}
+
+fn copy_words(board: u64, text: str) needs { Metal } {
+    let _ = Metal.m0(board, sel(c"clearContents"))
+    let _ = Metal.m2(board, sel(c"setString:forType:"), tx(text), tx("public.utf8-plain-text"))
+}
+
+/// Command and V, as if pressed.
+fn press_paste() needs { Metal } {
+    for on in [1i32, 0i32] {
+        let e = Metal.key_event(0, 9, on)
+        Metal.key_flags(e, 1048576)
+        Metal.key_post(0, e)
+        Metal.let_go(e)
+    }
+}
+
+/// The tidied words are kept only when they still look like what was said.
+fn believable(raw: str, clean: str) -> bool {
+    let a = tidy(raw).trim().split(" ").len()
+    let b = tidy(clean).trim().split(" ").len()
+    !clean.trim().is_empty() && !clean.contains("<transcript") && !clean.contains("</think") && b <= a * 3 / 2 + 4 && (a < 12 || b * 3 >= a)
+}
+
+fn old_said(home: str) -> Vec<Said> needs { std.sys.Fs } {
+    let out: Vec<Said> = []
+    for l in std.text.from_utf8_lossy(std.sys.Fs.read("$home/dettature.txt") ?? []).lines() {
+        try { let q = std.json.Value.parse_bytes(std.bytes.of_str(l))?; out.push(Said { when: text_of(q, "when"), secs: number_of(q, "secs", 0.0), text: text_of(q, "text") }) } catch { std.json.Bad { .. } => continue }
+    }
+    out
+}
+
+/// Keeps the list, newest first, one a line.
+fn keep_said(home: str, all: Vec<Said>) -> bool needs { std.sys.Fs } {
+    let s = ""
+    for a in all { s.push("{\"when\":\"${quoted(a.when)}\",\"secs\":${a.secs},\"text\":\"${quoted(a.text)}\"}\n") }
+    try { std.sys.Fs.write_atomic("$home/dettature.txt", std.bytes.of_str(s))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The models behind dictation, and what is needed while talking.
+struct Scribe { home: str, res: str, probe: str, ear: Vec<Ear>, wide: Vec<Whisper>, editor: Vec<Editor>, tongue: str, sign: Sign, aside: Aside }
+
+fn tell(talk: std.sync.Mutex<Talk>, s: str) { talk.with { mut t => t.note = s.clone() } }
+
+/// Opens the models asked for; with the chosen one missing the other does its work. Gives back what is wrong.
+fn Scribe.open(mut s: Scribe, which: u64, clean: bool) -> str needs { Metal, std.sys.Fs } {
+    let orukeet = size_of("${s.home}/orecchio/encoder.int8.onnx") > 0
+    let whisper = size_of("${s.home}/whisper/modello.bin") > 0
+    let broken = tr("Il modello della dettatura è rovinato: riscaricalo dalla pagina Modelli.", "The dictation model is damaged: download it again from Models.")
+    if !orukeet { s.ear = [] }
+    if !whisper || (which == 0 && orukeet) { s.wide = [] }
+    if whisper && (which == 1 || !orukeet) {
+        if s.wide.is_empty() { try { s.wide.push(Whisper.open(Gpu.open()?, "${s.home}/whisper/modello.bin")?) } catch { _ => { return broken } } }
+    } else if orukeet && s.ear.is_empty() { try { s.ear.push(Ear.open(Gpu.open()?, "${s.home}/orecchio")?) } catch { _ => { return broken } } }
+    // without the editor dictation still works, only as it was said
+    let model = "${s.home}/pulizia/modello.gguf"
+    if size_of(model) == 0 { s.editor = [] }
+    if clean && s.editor.is_empty() && size_of(model) > 0 {
+        let own = std.sys.Fs.read("${s.home}/pulizia/istruzioni.txt") ?? (std.sys.Fs.read("${s.res}/${if italian() { "istruzioni.txt" } else { "istruzioni_en.txt" }}") ?? [])
+        let orders = std.text.from_utf8_lossy(own).trim().clone()
+        try { let e = Editor.open(Gpu.open()?, model)?; e.learn(orders); s.editor.push(e) } catch { std.Malformed { .. } => { return tr("Il modello che ripulisce il testo è rovinato: scrivo quello che dici così com'è.", "The cleanup model is damaged: your words are written as they are.") } }
+    }
+    ""
+}
+
+fn Scribe.able(s: Scribe) -> bool { !s.ear.is_empty() || !s.wide.is_empty() }
+
+fn Scribe.heard(s: Scribe, x: [f32]) -> str needs { Metal } { if s.wide.is_empty() { s.ear[0].write(x) } else { s.wide[0].write(x, s.tongue) } }
+
+/// Sound at 16 kHz to words, tidied if asked.
+fn Scribe.words(mut s: Scribe, x: [f32], clean: bool) -> str needs { Metal } {
+    let raw = s.heard(x).trim().clone()
+    if raw.is_empty() || !clean || s.editor.is_empty() { return raw }
+    let out = s.editor[0].tidy(raw)
+    if believable(raw, out) { out } else { raw }
+}
+
+/// Puts words where one is writing. False when they are only on the clipboard.
+fn Scribe.paste(mut s: Scribe, text: str) -> bool needs { Metal, std.sys.Clock } {
+    let board = clip(s.probe)
+    if s.aside.items != 0 { Metal.free(s.aside.items); s.aside.items = 0 }
+    if Metal.may_press() & 255 == 0 && s.probe.is_empty() { copy_words(board, text); return false }
+    let old = set_aside(board)
+    copy_words(board, text)
+    s.aside = Aside { items: old, count: Metal.m0(board, sel(c"changeCount")), due: std.sys.Clock.now() + 700000000 }
+    if s.probe.is_empty() { press_paste() }
+    true
+}
+
+/// Gives the clipboard back, unless something else was copied in the meantime.
+fn Scribe.restore(mut s: Scribe) needs { Metal, std.sys.Clock } {
+    if s.aside.items == 0 || std.sys.Clock.now() < s.aside.due { return }
+    let board = clip(s.probe)
+    if Metal.m0(board, sel(c"changeCount")) == s.aside.count {
+        let _ = Metal.m0(board, sel(c"clearContents"))
+        if Metal.m0(s.aside.items, sel(c"count")) > 0 { let _ = Metal.m1(board, sel(c"writeObjects:"), s.aside.items) }
+    }
+    Metal.free(s.aside.items)
+    s.aside.items = 0
+}
+
+fn Scribe.keep(s: Scribe, talk: std.sync.Mutex<Talk>, one: Said) needs { Metal, std.sys.Fs } {
+    let all: Vec<Said> = [one.clone()]
+    talk.with { mut t => { all.append_cloned(t.said); if all.len() > 200 { all.truncate(200) }; t.said = all.clone(); t.fresh = true } }
+    if !keep_said(s.home, all) { tell(talk, tr("Non riesco a salvare l'elenco: controlla lo spazio sul disco.", "Cannot save the list: check the disk space.")) }
+}
+
+/// Listens until the key is let go (or the button pressed again), then writes. `key` is 0 when started from the window.
+fn Scribe.session(mut s: Scribe, talk: std.sync.Mutex<Talk>, key: u64, clean: bool) needs { Metal, std.sys.Fs, std.sys.Clock } {
+    let path = if s.probe.is_empty() { "${s.home}/dettatura.wav" } else { "${s.probe}/detta.wav" }
+    let rec: u64 = 0
+    if s.probe.is_empty() {
+        let may = mic()
+        if may == 1 || may == 2 { tell(talk, tr("Il microfono è bloccato: Impostazioni di Sistema, Privacy e sicurezza, Microfono, VoiceHub.", "The microphone is blocked: System Settings, Privacy & Security, Microphone, VoiceHub.")); return }
+        rec = record(path, 16000)
+        if rec == 0 { tell(talk, tr("Non riesco a usare il microfono.", "Cannot use the microphone.")); return }
+        if may == 0 {
+            // the first time the Mac asks for the permission: what is recorded meanwhile is nothing
+            tell(talk, tr("Dai il permesso al microfono, poi riprova.", "Allow the microphone, then try again."))
+            Metal.nap(400000)
+            let _ = Metal.m0(rec, sel(c"stop"))
+            Metal.free(rec)
+            let _ = std.sys.Fs.remove(path) ?? ()
+            return
+        }
+    }
+    let began = std.sys.Clock.now()
+    talk.with { mut t => { t.live = true; t.note = ""; t.ask = "" } }
+    s.sign.show(" ")
+    // the window sleeps between one event and the next: this wakes it, and the bars start at once
+    poke()
+    // while one talks the weights come back from the disk, if the Mac had put them away
+    let _ = s.heard(Vec.filled<f32>(16000, 0.0))
+    if clean && !s.editor.is_empty() { let _ = s.editor[0].tidy("Va bene.") }
+    let drop = false
+    while true {
+        if down(ESC) { drop = true; break }
+        if key != 0 && !s.held(key) { break }
+        let over = false
+        if key == 0 { talk.with { mut t => if t.ask == "basta" { t.ask = ""; over = true } } }
+        if over || std.sys.Clock.now() - began > LONG_TALK { break }
+        let level = if rec != 0 { loudness(rec) } else { ((std.sys.Clock.now() - began).to_f64() / 1.1e8).sin().abs() * 0.8 }
+        talk.with { mut t => t.level = level }
+        Metal.nap(12000)
+    }
+    if rec != 0 { let _ = Metal.m0(rec, sel(c"stop")); Metal.free(rec) }
+    let took = std.sys.Clock.now() - began
+    talk.with { mut t => { t.live = false; t.level = 0.0 } }
+    if drop || (key != 0 && took < SLIP) { s.sign.show(""); tell(talk, if drop { tr("Annullato.", "Cancelled.") } else { "" }) }
+    else {
+        s.sign.show(tr("Scrivo…", "Writing…"))
+        tell(talk, tr("Scrivo…", "Writing…"))
+        let t0 = std.sys.Clock.now()
+        let x: Vec<f32> = []
+        try { x = resample(read_wav(std.sys.Fs.read(path)?)?, 16000) } catch { std.sys.IoError { .. } => {}, std.Malformed { .. } => {} }
+        let text = if x.len() < 1600 { "" } else { s.words(x, clean) }
+        if text.is_empty() { tell(talk, tr("Non ho sentito parole.", "No words were heard.")) }
+        else {
+            let there = if key != 0 { s.paste(text) } else { copy_words(clip(s.probe), text); false }
+            let ms = (std.sys.Clock.now() - t0) / 1000000
+            tell(talk, if there { tr("Scritto in $ms ms.", "Written in $ms ms.") } else if key != 0 { tr("Il testo è copiato: premi Comando + V. Per farlo scrivere da solo dai il permesso Accessibilità.", "The text is copied: press Command + V. To have it typed for you, allow Accessibility.") } else { tr("Fatto in $ms ms: il testo è anche copiato.", "Done in $ms ms: the text is copied too.") })
+            s.keep(talk, Said { when: stamp()[0..16].clone(), secs: x.len().to_f64() / 16000.0, text })
+        }
+        s.sign.show("")
+    }
+    // the voice itself is not kept
+    if s.probe.is_empty() { let _ = std.sys.Fs.remove(path) ?? () }
+}
+
+/// Words of a sound file, exactly as said.
+fn Scribe.file(mut s: Scribe, talk: std.sync.Mutex<Talk>, path: str) needs { Metal, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    tell(talk, tr("Trascrivo il file…", "Transcribing the file…"))
+    let to = "${s.home}/file.wav"
+    let x: Vec<f32> = []
+    try {
+        let done = std.sys.Process.run_status(std.sys.Command { args: ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path.clone(), to.clone()], ..std.sys.command("/usr/bin/afconvert") })?
+        if done.status == (.Code { code: 0 }) { x = read_wav(std.sys.Fs.read(to)?)?.x }
+    } catch { std.sys.IoError { .. } => {}, std.Malformed { .. } => {} }
+    let _ = std.sys.Fs.remove(to) ?? ()
+    if x.len() < 1600 { tell(talk, tr("Non riesco a leggere quel file audio.", "That sound file cannot be read.")); return }
+    let text = s.words(x, false)
+    if text.is_empty() { tell(talk, tr("In quel file non ho sentito parole.", "No words were heard in that file.")); return }
+    copy_words(clip(s.probe), text)
+    s.keep(talk, Said { when: stamp()[0..16].clone(), secs: x.len().to_f64() / 16000.0, text })
+    tell(talk, tr("File trascritto: il testo è anche copiato.", "File transcribed: the text is copied too."))
+}
+
+/// Wakes the window's loop from another thread.
+fn poke() needs { Metal } {
+    let e = Metal.event(cls(c"NSEvent"), sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"), 15, Pair { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, 0, 0, 0)
+    let _ = Metal.m2(Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication")), sel(c"postEvent:atStart:"), e, 0)
+}
+
+/// The dictation's own thread: watches the key and does what the window asks.
+fn scribe(home: str, res: str, talk: std.sync.Mutex<Talk>, sign: Sign, probe: str) needs { Metal, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let s = Scribe { home: home.clone(), res: res.clone(), probe: probe.clone(), ear: [], wide: [], editor: [], tongue: "", sign, aside: Aside { items: 0, count: 0, due: 0 } }
+    let seen: u64 = 0
+    let bad = ""
+    // a key already held when the app opens does not count
+    let before = true
+    while true {
+        let pool = Metal.pool()
+        let key: u64 = 0
+        let clean = true
+        let ask = ""
+        let turn: u64 = 0
+        let which: u64 = 0
+        talk.with { mut t => { key = t.key; clean = t.clean; ask = t.ask.clone(); t.ask = ""; turn = t.turn; which = t.ear; s.tongue = t.tongue.clone() } }
+        if turn != seen {
+            // another model was chosen, brought or taken away
+            bad = s.open(which, clean)
+            seen = turn
+            let able = s.able()
+            talk.with { mut t => { t.ready = true; t.able = able; t.note = bad.clone() } }
+        }
+        let voice = ""
+        talk.with { mut t => { voice = t.voice.clone(); t.voice = "" } }
+        if !voice.is_empty() { let one = s.sample(voice); talk.with { mut t => t.sample = [one.clone()] }; poke() }
+        let held = s.held(key)
+        if !s.able() { if (held && !before) || !ask.is_empty() { tell(talk, if bad.is_empty() { tr("Per dettare serve un modello: scaricalo dalla pagina Modelli.", "Dictation needs a model: download one from Models.") } else { bad.clone() }) } }
+        else if held && !before {
+            // two apps on one key would both write
+            if key == FN_KEY && Metal.m0(Metal.m1(cls(c"NSRunningApplication"), sel(c"runningApplicationsWithBundleIdentifier:"), tx(RIVAL)), sel(c"count")) > 0 { tell(talk, tr("OpenWhispr è aperto e usa lo stesso tasto: chiudilo, o scegli un altro tasto qui.", "OpenWhispr is open and uses the same key: quit it, or choose another key here.")) }
+            else { s.session(talk, key, clean); held = s.held(key) }
+        }
+        else if ask == "inizia" { s.session(talk, 0, clean) }
+        else if ask == "svuota" { talk.with { mut t => { t.said = []; t.fresh = true; t.note = tr("Elenco svuotato.", "List emptied.") } }; let _ = keep_said(home, []) }
+        else if ask.starts_with("file ") { s.file(talk, ask[5..ask.len()]) }
+        s.restore()
+        before = held
+        Metal.drain(pool)
+        Metal.nap(if key == 0 { 100000 } else { 20000 })
+    }
+}
+
+/// Languages of Whisper worth a place in the list: the rest are found by themselves.
+const OFFERED: str = " it en es fr de pt nl pl ru uk tr ar hi zh ja ko"
+
+fn tongue_name(code: str) -> str needs { Metal } {
+    if code.is_empty() { return tr("Lingua automatica", "Automatic language") }
+    let l = Metal.m1(Metal.m0(cls(c"NSLocale"), sel(c"alloc")), sel(c"initWithLocaleIdentifier:"), tx(tr("it", "en")))
+    let n = from_ns(Metal.m1(l, sel(c"localizedStringForLanguageCode:"), tx(code)))
+    Metal.free(l)
+    "${large(n[0..1])}${n[1..n.len()]}"
+}
+
+fn key_name(key: u64) -> str needs { Metal } { if key == 63 { tr("fn (mappamondo)", "fn (globe)") } else if key == 61 { tr("Opzione di destra", "Right Option") } else if key == 54 { tr("Comando di destra", "Right Command") } else { tr("Nessun tasto", "No key") } }
+
+/// The page of dictation: a copy of what the scribe says, and the bars of the voice, here and in the floating sign.
+struct Page { ready: bool, able: bool, live: bool, clean: bool, grant: bool, key: u64, ear: u64, note: str, said: Vec<Said>, more: u64, levels: Vec<f32>, hud: Meter }
+
+fn Page.new(sign: Sign) -> Page needs { Metal } {
+    let hud = Meter.open(sign.seat, 22, Rect { x: 44.0, y: 8.0, w: 118.0, h: 24.0 })
+    hud.show(false)
+    Page { ready: false, able: false, live: false, clean: true, grant: false, key: FN_KEY, ear: 0, note: "", said: [], more: 0, levels: Vec.filled<f32>(26, 0.0), hud }
+}
+
+fn Page.draw(p: Page, w: Win, mut v: ui.View<Msg>, wide: f32) needs { Metal } {
+    let st = v.style(ui.Style { bg: .Some(ink(RAISE)), pad: ui.Insets.all(20.0) })
+    v.row("card", ui.Box { h: px(108.0), gap: 20.0, align: .Center, style: st }) { mut v =>
+        sign_box(mut v, "rec", if p.live { "stop.fill" } else { "mic.fill" }, if p.live { tr("Ferma", "Stop") } else { tr("Registra", "Record") }, NIGHT, .Some(if p.live { RED } else { GREEN }), 68.0, 24.0, true, Msg.Talk)
+        v.col("t", ui.Box { gap: 8.0 }) { mut v =>
+            say(mut v, "lead", if p.live { tr("Ti ascolto", "Listening") } else if !p.able { tr("Manca il modello", "No model yet") } else if p.key == 0 { tr("Premi il microfono e parla", "Press the microphone and talk") } else if p.key == 63 { tr("Tieni premuto fn e parla", "Hold fn and talk") } else if p.key == 61 { tr("Tieni premuto Opzione di destra e parla", "Hold right Option and talk") } else { tr("Tieni premuto Comando di destra e parla", "Hold right Command and talk") }, 18.0, STONE)
+            say(mut v, "note", if !p.note.is_empty() { p.note.clone() } else if !p.ready { tr("Preparo la dettatura…", "Getting ready…") } else if !p.able { tr("Per dettare serve un modello: premi il microfono per sceglierlo.", "Dictation needs a model: press the microphone to choose one.") } else { tr("Con Esc annulli. Puoi anche premere il microfono.", "Esc cancels. You can also press the microphone.") }, 12.5, GREY)
+        }
+        if p.live { meter(mut v, "m", p.levels, 180.0, 56.0) } else if p.grant { press(mut v, "grant", tr("Dai i permessi…", "Allow access…"), .Plain, true, Msg.Grant) }
+    }
+    gap(mut v, "g2", 12.0)
+    v.row("tools", ui.Box { h: px(36.0), gap: 10.0 }) { mut v =>
+        let keys: Vec<str> = []
+        for k in KEYS { keys.push(key_name(k)) }
+        choice(mut v, L_KEY, tr("Tasto per dettare", "Key for dictation"), keys, w.sel[L_KEY], w.open == L_KEY, px(200.0), 200.0)
+        choice(mut v, L_EAR, tr("Modello che ascolta", "Model that listens"), [tr("Orukeet, il più veloce", "Orukeet, the fastest"), tr("Whisper, 99 lingue", "Whisper, 99 languages")], w.sel[L_EAR], w.open == L_EAR, px(228.0), 228.0)
+        // Orukeet finds the language by itself
+        if p.ear == 1 {
+            let names: Vec<str> = []
+            for c in OFFERED.split(" ") { names.push(tongue_name(c)) }
+            choice(mut v, L_TONGUE, tr("Lingua che parli", "Language you speak"), names, w.sel[L_TONGUE], w.open == L_TONGUE, px(196.0), 196.0)
+        }
+        v.space()
+        tick(mut v, "clean", tr("Togli gli «ehm»", "Tidy up"), p.clean, Msg.Clean)
+    }
+    gap(mut v, "g3", 14.0)
+    v.row("over", ui.Box { h: px(38.0), align: .Center, gap: 4.0 }) { mut v =>
+        title(mut v, "t", tr("TESTI DETTATI", "DICTATED TEXTS"))
+        v.space()
+        press(mut v, "file", tr("Trascrivi un file…", "Transcribe a file…"), .Bare, p.able, Msg.Sound)
+        if !p.said.is_empty() { press(mut v, "wipe", tr("Svuota…", "Empty…"), .Bare, true, Msg.Wipe) }
+    }
+    ruled(mut v, "l2")
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        if p.said.is_empty() { nothing(mut v, "text.bubble", tr("Qui compare quello che detti.", "What you dictate appears here.")) }
+        for i in 0..p.said.len() {
+            let a = p.said[i]
+            row(mut v, i) { mut v =>
+                v.col("t", ui.Box { gap: 5.0 }) { mut v =>
+                    let n = tidy(a.text).trim().split(" ").len()
+                    say(mut v, "a", fit(tidy(a.text), 13.0, wide - 130.0), 13.0, STONE)
+                    say(mut v, "b", "${day_of(a.when)} · ${tenth(a.secs)} s · ${if n == 1 { tr("1 parola", "1 word") } else { tr("$n parole", "$n words") }}", 11.5, GREY)
+                }
+                press(mut v, "copy", tr("Copia", "Copy"), .Bare, true, Msg.Copy { text: a.text.clone() })
+            }
+        }
+        gap(mut v, "end", 20.0)
+    }
+}
+
+/// Tells the scribe what was chosen, and keeps it for the next time.
+fn Page.keep(mut p: Page, sel: [u64], x: Shared) needs { Metal, std.sys.Fs } {
+    let key = KEYS[sel[L_KEY]]
+    let ear = sel[L_EAR]
+    let clean = p.clean
+    let tongue = OFFERED.split(" ")[sel[L_TONGUE]].clone()
+    let ok = try { std.sys.Fs.write_atomic("${x.home}/dettatura.json", std.bytes.of_str("{\"key\":$key,\"clean\":${if clean { 1u64 } else { 0u64 }},\"ear\":$ear,\"tongue\":\"$tongue\"}"))?; true } catch { std.sys.IoError { .. } => false }
+    x.talk.with { mut q => { if q.ear != ear || q.clean != clean { q.turn += 1 }; q.key = key; q.clean = clean; q.ear = ear; q.tongue = tongue.clone(); q.note = if ok { "" } else { tr("Non riesco a salvare la scelta: controlla lo spazio sul disco.", "Cannot save the choice: check the disk space.") } } }
+}
+
+/// Keeps the page as the scribe left things.
+fn Page.refresh(mut p: Page, talk: std.sync.Mutex<Talk>, beat: u64) needs { Metal } {
+    let was = p.live
+    let level: f64 = 0.0
+    talk.with { mut t => {
+        if t.fresh || beat == 0 { p.said = t.said.clone(); t.fresh = false }
+        p.live = t.live
+        p.key = t.key
+        p.ear = t.ear
+        p.clean = t.clean
+        p.able = t.able
+        p.ready = t.ready
+        p.note = t.note.clone()
+        level = t.level
+    } }
+    if p.live != was { p.hud.show(p.live); p.levels = Vec.filled<f32>(26, 0.0) }
+    if p.live { push_level(mut p.levels, level.to_f32()); p.hud.push(level) }
+    // permissions change rarely: a look every few turns is enough
+    if beat % 8 == 0 { p.grant = p.able && !(mic() == 3 && (p.key == 0 || Metal.may_press() & 255 != 0)) }
+}
+
+fn first_talk(home: str) -> Talk needs { std.sys.Fs } {
+    let t = Talk { ear: 0, tongue: "", level: 0.0, able: false, turn: 1, key: FN_KEY, clean: true, ask: "", said: old_said(home), fresh: true, note: "", live: false, ready: false, voice: "", sample: [] }
+    try {
+        let q = std.json.Value.parse_bytes(std.sys.Fs.read("$home/dettatura.json") ?? [])?
+        t.key = number_of(q, "key", 63.0).to_u64()
+        t.clean = number_of(q, "clean", 1.0) != 0.0
+        t.ear = std.num.min(number_of(q, "ear", 0.0).to_u64(), 1)
+        t.tongue = text_of(q, "tongue")
+    } catch { std.json.Bad { .. } => {} }
+    t
+}

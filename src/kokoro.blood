@@ -1,0 +1,481 @@
+namespace voce
+
+// Kokoro: the light reader. Small, quick, with ready voices.
+
+/// Each sign of the way words sound, after its number.
+const SIGNS: str = "1;|2:|3,|4.|5!|6?|9\u{2014}|10\u{2026}|11\"|12(|13)|14\u{201c}|15\u{201d}|16 |17\u{303}|18\u{2a3}|19\u{2a5}|20\u{2a6}|21\u{2a8}|22\u{1d5d}|23\u{ab67}|24A|25I|31O|33Q|35S|36T|39W|41Y|42\u{1d4a}|43a|44b|45c|46d|47e|48f|50h|51i|52j|53k|54l|55m|56n|57o|58p|59q|60r|61s|62t|63u|64v|65w|66x|67y|68z|69\u{251}|70\u{250}|71\u{252}|72\u{e6}|75\u{3b2}|76\u{254}|77\u{255}|78\u{e7}|80\u{256}|81\u{f0}|82\u{2a4}|83\u{259}|85\u{25a}|86\u{25b}|87\u{25c}|90\u{25f}|92\u{261}|99\u{265}|101\u{268}|102\u{26a}|103\u{29d}|110\u{26f}|111\u{270}|112\u{14b}|113\u{273}|114\u{272}|115\u{274}|116\u{f8}|118\u{278}|119\u{3b8}|120\u{153}|123\u{279}|125\u{27e}|126\u{27b}|128\u{281}|129\u{27d}|130\u{282}|131\u{283}|132\u{288}|133\u{2a7}|135\u{28a}|136\u{28b}|138\u{28c}|139\u{263}|140\u{264}|142\u{3c7}|143\u{28e}|147\u{292}|148\u{294}|156\u{2c8}|157\u{2cc}|158\u{2d0}|162\u{2b0}|164\u{2b2}|169\u{2193}|171\u{2192}|172\u{2197}|173\u{2198}|177\u{1d7b}"
+
+/// A product over `k` rows of `c` numbers that are `d` apart.
+struct Weave { w: At, b: At, c: u64, k: u64, n: u64 }
+
+/// How a style bends the columns of a stage.
+struct Coat { w: Vec<f32>, b: Vec<f32>, c: u64 }
+
+/// Evened, styled, woven, twice; and the straight way beside it.
+struct Knot { n1: u64, c1: Weave, n2: u64, c2: Weave, cross: Option<Weave>, pool: Option<Weave> }
+
+struct Loop { n1: u64, a1: At, c1: Weave, n2: u64, a2: At, c2: Weave }
+
+/// A memory that reads both ways, 256 numbers each.
+struct Tide { w: Vec<f32>, r: Vec<f32>, b: Vec<f32>, wb: Vec<f32>, rb: Vec<f32>, bb: Vec<f32>, k: u64 }
+
+struct Kokoro {
+    g: Gpu, sound: Vec<f32>, seat: Vec<f32>, kind: Vec<f32>, n0: Vec<f32>, into: Weave, q: Weave, k: Weave, v: Weave, o: Weave, n1: At, up: Weave, down: Weave, n2: At, out: Weave
+    letter: Vec<f32>, cnn: Vec<Weave>, cn: Vec<At>, tide: Tide, waves: Vec<Tide>, calm: Vec<Coat>, last: Tide, long_w: Vec<f32>, long_b: Vec<f32>, shared: Tide
+    coats: Vec<Coat>, tune: Vec<Knot>, loud: Vec<Knot>, tune_out: Weave, loud_out: Weave, f0: Vec<f32>, f0b: f32, nn: Vec<f32>, nnb: f32
+    enc: Knot, dec: Vec<Knot>, res: Weave, ups: Vec<Weave>, breath: Vec<Weave>, breath_res: Vec<Vec<Loop>>, loops: Vec<Vec<Loop>>, post: Weave, hum: At, none: At, ids: Map<str, u64>
+}
+
+/// Reads the pieces off the file while it is open.
+struct Maker { g: Gpu, w: Weights, k: Work, none: At, coats: Vec<Coat> }
+
+fn Weights.floats(w: Weights, name: str, n: u64) -> Vec<f32> needs { Metal } { let a = w.get(name); let v = Vec.filled<f32>(n, 0.0); let _ = Metal.get_floats(mut v, Metal.m0(a.b, sel(c"contents")) + a.o, n * 4); v }
+
+fn Maker.weave(m: Maker, name: str, c: u64, k: u64, n: u64, normed: bool, bias: bool) -> Weave needs { Metal } {
+    let y = m.g.buffer((n * c * k + 1) / 2)
+    let v = m.w.get(if normed { "$name.weight_v" } else { "$name.weight" })
+    m.k.run(m.g.p.brew, [v, if normed { m.w.get("$name.weight_g") } else { m.none }, y], [n.to_i32(), c.to_i32(), k.to_i32(), if normed { 1 } else { 0 }, 0, 0, 0, 0], n, 1, 32)
+    Weave { w: y, b: if bias { m.w.get("$name.bias") } else { m.none }, c, k, n }
+}
+
+fn Maker.coat(mut m: Maker, name: str, c: u64) -> u64 needs { Metal } {
+    m.coats.push(Coat { w: m.w.floats("$name.fc.weight", c * 256), b: m.w.floats("$name.fc.bias", c * 2), c })
+    m.coats.len() - 1
+}
+
+fn Maker.knot(mut m: Maker, name: str, c: u64, n: u64, up: bool) -> Knot needs { Metal } {
+    let pool: Option<Weave> = .None
+    if up { pool = .Some(m.weave("$name.pool", 1, 3, c, true, true)) }
+    let cross: Option<Weave> = .None
+    if c != n { cross = .Some(m.weave("$name.conv1x1", c, 1, n, true, false)) }
+    let n1 = m.coat("$name.norm1", c)
+    let n2 = m.coat("$name.norm2", n)
+    Knot { n1, c1: m.weave("$name.conv1", c, 3, n, true, true), n2, c2: m.weave("$name.conv2", n, 3, n, true, true), cross, pool }
+}
+
+fn Maker.loops(mut m: Maker, name: str, c: u64, k: u64) -> Vec<Loop> needs { Metal } {
+    let out: Vec<Loop> = []
+    for i in 0..3u64 {
+        let n1 = m.coat("$name.adain1.$i", c)
+        let n2 = m.coat("$name.adain2.$i", c)
+        out.push(Loop { n1, a1: m.w.get("$name.alpha1.$i"), c1: m.weave("$name.convs1.$i", c, k, c, true, true), n2, a2: m.w.get("$name.alpha2.$i"), c2: m.weave("$name.convs2.$i", c, k, c, true, true) })
+    }
+    out
+}
+
+fn sum_of(a: [f32], b: [f32]) -> Vec<f32> { let o: Vec<f32> = Vec.with_capacity<f32>(a.len()); for i in 0..a.len() { o.push(a[i] + b[i]) }; o }
+
+fn Maker.tide(m: Maker, p: str, k: u64) -> Tide needs { Metal } {
+    let w = m.w
+    Tide {
+        w: w.floats("$p.weight_ih_l0", 1024 * k), r: w.floats("$p.weight_hh_l0", 262144), b: sum_of(w.floats("$p.bias_ih_l0", 1024), w.floats("$p.bias_hh_l0", 1024))
+        wb: w.floats("$p.weight_ih_l0_reverse", 1024 * k), rb: w.floats("$p.weight_hh_l0_reverse", 262144), bb: sum_of(w.floats("$p.bias_ih_l0_reverse", 1024), w.floats("$p.bias_hh_l0_reverse", 1024)), k
+    }
+}
+
+/// A step up: every row becomes `k / 2` rows of `n`.
+fn Maker.rise(m: Maker, name: str, c: u64, n: u64, k: u64) -> Weave needs { Metal } {
+    let y = m.g.buffer(c * n * k / 2)
+    m.k.run(m.g.p.brew_up, [m.w.get("$name.weight_v"), m.w.get("$name.weight_g"), y], [c.to_i32(), n.to_i32(), k.to_i32(), 0, 0, 0, 0, 0], c, 1, 32)
+    let b = m.w.floats("$name.bias", n)
+    let all: Vec<f32> = []
+    for _i in 0..k / 2 { more(mut all, b) }
+    Weave { w: y, b: m.g.load(all), c, k: 2, n: n * k / 2 }
+}
+
+fn both_gains(w: Weights, g: Gpu, a: str, b: str, n: u64) -> At needs { Metal } { let v = w.floats(a, n); more(mut v, w.floats(b, n)); g.load(v) }
+
+fn scalar3(w: Weights, name: str) -> Vec<f32> needs { Metal } { let v = w.floats("$name.weight_v", 3); let g = w.floats("$name.weight_g", 1)[0] / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); [v[0] * g, v[1] * g, v[2] * g] }
+
+fn Kokoro.open(g: Gpu, path: str) -> Kokoro needs { Metal } fails { std.Malformed, std.json.Bad } {
+    let w = Weights.open(g, path, false)?
+    let none = g.buffer(4096)
+    let m = Maker { g, w, k: g.work(), none, coats: [] }
+    let e = "bert.encoder.albert_layer_groups.0.albert_layers.0"
+    let cnn: Vec<Weave> = []
+    let cn: Vec<At> = []
+    for i in 0..3u64 { cnn.push(m.weave("text_encoder.cnn.$i.0", 512, 5, 512, true, true)); cn.push(both_gains(m.w, g, "text_encoder.cnn.$i.1.gamma", "text_encoder.cnn.$i.1.beta", 512)) }
+    let waves: Vec<Tide> = []
+    let calm: Vec<Coat> = []
+    for i in 0..3u64 {
+        waves.push(m.tide("predictor.text_encoder.lstms.${i * 2}", 640))
+        calm.push(Coat { w: m.w.floats("predictor.text_encoder.lstms.${i * 2 + 1}.fc.weight", 131072), b: m.w.floats("predictor.text_encoder.lstms.${i * 2 + 1}.fc.bias", 1024), c: 512 })
+    }
+    let tune: Vec<Knot> = [m.knot("predictor.F0.0", 512, 512, false), m.knot("predictor.F0.1", 512, 256, true), m.knot("predictor.F0.2", 256, 256, false)]
+    let loud: Vec<Knot> = [m.knot("predictor.N.0", 512, 512, false), m.knot("predictor.N.1", 512, 256, true), m.knot("predictor.N.2", 256, 256, false)]
+    let enc = m.knot("decoder.encode", 514, 1024, false)
+    let dec: Vec<Knot> = [m.knot("decoder.decode.0", 1090, 1024, false), m.knot("decoder.decode.1", 1090, 1024, false), m.knot("decoder.decode.2", 1090, 1024, false), m.knot("decoder.decode.3", 1090, 512, true)]
+    let t = "decoder.generator"
+    let breath_res: Vec<Vec<Loop>> = [m.loops("$t.noise_res.0", 256, 7), m.loops("$t.noise_res.1", 128, 11)]
+    let loops: Vec<Vec<Loop>> = []
+    for i in 0..6u64 { loops.push(m.loops("$t.resblocks.$i", if i < 3 { 256 } else { 128 }, [3u64, 7, 11][i % 3])) }
+    // the nine tones, their shift, and how strong nine breaths are together
+    let lin = m.w.floats("$t.m_source.l_linear.weight", 9)
+    let s: f32 = 0.0
+    for x in lin { s += x * x }
+    lin.push(m.w.floats("$t.m_source.l_linear.bias", 1)[0])
+    lin.push(s.sqrt())
+    let ids: Map<str, u64> = Map.new()
+    for p in SIGNS.split("|") { let k: u64 = 0; while k < p.len() && p.byte(k) >= 48 && p.byte(k) <= 57 { k += 1 }; ids.insert(p[k..p.len()].clone(), std.num.parse_u64(p[0..k]) ?? 0) }
+    let it = Kokoro {
+        g, sound: m.w.floats("bert.embeddings.word_embeddings.weight", 178 * 128), seat: m.w.floats("bert.embeddings.position_embeddings.weight", 65536), kind: m.w.floats("bert.embeddings.token_type_embeddings.weight", 128)
+        n0: { let v = m.w.floats("bert.embeddings.LayerNorm.weight", 128); more(mut v, m.w.floats("bert.embeddings.LayerNorm.bias", 128)); v }, into: m.weave("bert.encoder.embedding_hidden_mapping_in", 128, 1, 768, false, true)
+        q: m.weave("$e.attention.query", 768, 1, 768, false, true), k: m.weave("$e.attention.key", 768, 1, 768, false, true), v: m.weave("$e.attention.value", 768, 1, 768, false, true), o: m.weave("$e.attention.dense", 768, 1, 768, false, true)
+        n1: both_gains(m.w, g, "$e.attention.LayerNorm.weight", "$e.attention.LayerNorm.bias", 768), up: m.weave("$e.ffn", 768, 1, 2048, false, true), down: m.weave("$e.ffn_output", 2048, 1, 768, false, true)
+        n2: both_gains(m.w, g, "$e.full_layer_layer_norm.weight", "$e.full_layer_layer_norm.bias", 768), out: m.weave("bert_encoder", 768, 1, 512, false, true)
+        letter: m.w.floats("text_encoder.embedding.weight", 178 * 512), cnn, cn, tide: m.tide("text_encoder.lstm", 512), waves, calm, last: m.tide("predictor.lstm", 640)
+        long_w: m.w.floats("predictor.duration_proj.linear_layer.weight", 25600), long_b: m.w.floats("predictor.duration_proj.linear_layer.bias", 50), shared: m.tide("predictor.shared", 640)
+        tune, loud, tune_out: m.weave("predictor.F0_proj", 256, 1, 1, false, true), loud_out: m.weave("predictor.N_proj", 256, 1, 1, false, true), f0: scalar3(m.w, "decoder.F0_conv"), f0b: m.w.floats("decoder.F0_conv.bias", 1)[0], nn: scalar3(m.w, "decoder.N_conv"), nnb: m.w.floats("decoder.N_conv.bias", 1)[0]
+        enc, dec, res: m.weave("decoder.asr_res.0", 512, 1, 64, true, true), ups: [m.rise("$t.ups.0", 512, 256, 20), m.rise("$t.ups.1", 256, 128, 12)], breath: [m.weave("$t.noise_convs.0", 22, 12, 256, false, true), m.weave("$t.noise_convs.1", 22, 1, 128, false, true)], breath_res, loops
+        post: m.weave("$t.conv_post", 128, 7, 22, true, true), hum: g.load(lin), none, ids, coats: []
+    }
+    m.k.send()
+    m.k.wait()
+    it.coats = m.coats
+    it
+}
+
+/// Reads the rows both ways: 512 numbers a row.
+fn Tide.run(t: Tide, x: [f32], n: u64) -> Vec<f32> needs { Metal } {
+    let out = Vec.filled<f32>(n * 512, 0.0)
+    for back in 0..2u64 {
+        let z: Vec<f32> = Vec.with_capacity<f32>(n * 1024)
+        for _i in 0..n { more(mut z, if back == 0 { t.b } else { t.bb }) }
+        Metal.many(101, 111, 112, n.to_i32(), 1024, t.k.to_i32(), 1.0, x, t.k.to_i32(), if back == 0 { t.w } else { t.wb }, t.k.to_i32(), 1.0, mut z, 1024)
+        let h = Vec.filled<f32>(256, 0.0)
+        let c = Vec.filled<f32>(256, 0.0)
+        let y = Vec.filled<f32>(1024, 0.0)
+        for j in 0..n {
+            let i = if back == 0 { j } else { n - 1 - j }
+            for k in 0..1024u64 { y[k] = z[i * 1024 + k] }
+            Metal.times(101, 111, 1024, 256, 1.0, if back == 0 { t.r } else { t.rb }, 256, h, 1, 1.0, mut y, 1)
+            for k in 0..256u64 { c[k] = squash(y[256 + k]) * c[k] + squash(y[k]) * y[512 + k].tanh(); h[k] = squash(y[768 + k]) * c[k].tanh(); out[i * 512 + back * 256 + k] = h[k] }
+        }
+    }
+    out
+}
+
+/// Room to work in.
+struct Loom { h: At, p: At, m: At, y: At, z: At, s: At, at: Vec<u64> }
+
+fn Work.weave(w: Work, x: At, c: Weave, y: At, rows: u64) needs { Metal } { w.mulh(x, c.w, y, c.b, rows, c.c * c.k, c.n, c.c) }
+
+/// Evens out, styles and bends `rows` rows of x, ready for a product over `k` rows `d` apart. `l`, `far`: how the rows of x are kept.
+fn Work.dressed(w: Work, t: Loom, x: At, coat: u64, al: Option<At>, c: u64, rows: u64, l: u64, far: u64, k: u64, d: u64) -> u64 needs { Metal } {
+    let p = w.g.p
+    w.run(p.tally, [x, t.p], [rows.to_i32(), c.to_i32(), l.to_i32(), far.to_i32(), 0, 0, 0, 0], (c + 31) / 32, (rows + 255) / 256, 32)
+    w.fence()
+    w.run(p.settle, [t.p, t.m], [rows.to_i32(), c.to_i32(), 0, 0, 0, 0, 0, 0], (c + 31) / 32, 1, 32)
+    w.fence()
+    let line = (rows + d - 1) / d + k - 1
+    let all = line * d * c
+    w.run(p.dress, [x, t.m, t.s.plus(t.at[coat]), al ?? t.m, t.h], [all.to_i32(), c.to_i32(), rows.to_i32(), l.to_i32(), far.to_i32(), line.to_i32(), d.to_i32(), (k / 2 + if al.is_some() { 256 } else { 0 }).to_i32()], (all + 255) / 256, 1, 256)
+    w.fence()
+    line
+}
+
+/// x becomes y; the rows double where the knot has a pool. Returns how many.
+fn Work.knot(w: Work, t: Loom, k: Knot, x: At, y: At, rows: u64) -> u64 needs { Metal } {
+    let p = w.g.p
+    let c = k.c1.c
+    let n = k.c1.n
+    let to = if k.pool.is_some() { rows * 2 } else { rows }
+    if k.cross is .Some(one) { w.all(p.thin, [x, t.h], rows * c); w.fence(); w.weave(t.h, one, t.z, rows); w.fence() } else { w.all(p.copy, [x, t.z], rows * c) }
+    let _ = w.dressed(t, x, k.n1, .None, c, rows, rows, 1, if k.pool.is_some() { 1 } else { 3 }, 1)
+    if k.pool is .Some(q) {
+        w.spread(p.twice, [t.h, q.w, t.p, q.b], (to + 2) * c, c, rows, 0)
+        w.fence()
+        w.weave(t.p, k.c1, t.y, to)
+    } else { w.weave(t.h, k.c1, t.y, to) }
+    w.fence()
+    let _ = w.dressed(t, t.y, k.n2, .None, n, to, to, 1, 3, 1)
+    w.weave(t.h, k.c2, t.y, to)
+    w.fence()
+    w.spread(p.rejoin, [t.y, t.z, y], to * n, n, to / rows, 0)
+    w.fence()
+    to
+}
+
+/// x = x + what three loops make of it.
+fn Work.loops(w: Work, t: Loom, ls: [Loop], x: At, rows: u64) needs { Metal } {
+    for i in 0..ls.len() {
+        let l = ls[i]
+        let c = l.c1.c
+        let far = [1u64, 3, 5][i]
+        let line = w.dressed(t, x, l.n1, .Some(l.a1), c, rows, rows, 1, l.c1.k, far)
+        w.weave(t.h, l.c1, t.y, line * far - (l.c1.k - 1))
+        w.fence()
+        let _ = w.dressed(t, t.y, l.n2, .Some(l.a2), c, rows, line, far, l.c2.k, 1)
+        w.weave(t.h, l.c2, t.y, rows)
+        w.fence()
+        w.all(w.g.p.add, [x, t.y, x], rows * c)
+        w.fence()
+    }
+}
+
+/// The numbers behind the signs; what it does not know is skipped.
+fn Kokoro.spelled(e: Kokoro, signs: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for c in signs.chars() { let s = ""; s.push_char(c); if e.ids.lookup(s) is .Some(i) { if out.len() < 511 { out.push(i) } } }
+    out.push(0)
+    out
+}
+
+/// The sound of the signs, 24000 numbers a second. `voice` holds 510 rows of 256: one for each length.
+fn Kokoro.say(e: Kokoro, signs: str, voice: [f32], speed: f32) -> Vec<f32> needs { Metal, std.sys.Clock } {
+    let g = e.g
+    let p = g.p
+    let tell = g_talks()
+    let t0 = std.sys.Clock.now()
+    let ids = e.spelled(signs)
+    let n = ids.len()
+    if n < 3 { return [] }
+    let row = std.num.min(n - 2, 510) - 1
+    let look = voice[row * 256..row * 256 + 128]
+    let mood = voice[row * 256 + 128..row * 256 + 256]
+    let pool = Metal.pool()
+    // what the words mean, and how the letters sound, together on the card
+    let em: Vec<f32> = Vec.with_capacity<f32>(n * 128)
+    let le_: Vec<f32> = Vec.filled<f32>(1024, 0.0)
+    for i in 0..n {
+        let v: Vec<f32> = Vec.with_capacity<f32>(128)
+        let s: f32 = 0.0
+        for k in 0..128u64 { let a = e.sound[ids[i] * 128 + k] + e.seat[i * 128 + k] + e.kind[k]; v.push(a); s += a }
+        let mean = s / 128.0
+        let q: f32 = 0.0
+        for a in v { q += (a - mean) * (a - mean) }
+        let r = 1.0 / (q / 128.0 + 1.0e-12).sqrt()
+        for k in 0..128u64 { em.push((v[k] - mean) * r * e.n0[k] + e.n0[128 + k]) }
+        more(mut le_, e.letter[ids[i] * 512..ids[i] * 512 + 512])
+    }
+    more(mut le_, Vec.filled<f32>(1024, 0.0))
+    let room = (n + 63) / 64 * 64
+    let x = g.buffer(n * 768)
+    let h = g.buffer(n * 2048)
+    let y = g.buffer(n * 2048)
+    let q = g.buffer(n * 768)
+    let k = g.buffer(n * 768)
+    let v = g.buffer(n * 768)
+    let tri = g.buffer(room * 768 * 3 / 2)
+    let first = g.load(em)
+    let lx = g.load(le_)
+    let lh = g.buffer((n + 4) * 256)
+    let ly = g.buffer(n * 512)
+    let w = g.work()
+    w.all(p.thin, [first, h], n * 128)
+    w.all(p.thin, [lx, lh], (n + 4) * 512)
+    w.fence()
+    w.weave(h, e.into, x, n)
+    w.fence()
+    for i in 0..12u64 {
+        w.all(p.thin, [x, h], n * 768)
+        if i < 3 { w.weave(lh, e.cnn[i], ly, n) }
+        w.fence()
+        w.weave(h, e.q, q, n)
+        w.weave(h, e.k, k, n)
+        w.weave(h, e.v, v, n)
+        if i < 3 { w.run(p.level_out, [ly, e.cn[i], lx], [512, 0, 0, 0, 0, 0, 0, 0], n, 1, 32) }
+        w.fence()
+        w.all(p.thin, [q, tri], n * 768)
+        w.all(p.thin, [k, tri.plus(room * 384)], n * 768)
+        w.all(p.thin, [v, tri.plus(room * 768)], n * 768)
+        if i < 3 { w.run(p.limp, [lx, lh], [((n + 4) * 512).to_i32(), 200, 512, 2, n.to_i32(), 0, 0, 0], ((n + 4) * 512 + 255) / 256, 1, 256) }
+        w.fence()
+        w.room(8192, 4096, 8192)
+        w.run(p.gaze, [tri, tri.plus(room * 384), tri.plus(room * 768), h], [n.to_i32(), 768, 0, 0, 0, 0, 0, 0], 12, (n + 31) / 32, 32)
+        w.fence()
+        w.weave(h, e.o, y, n)
+        w.fence()
+        w.all(p.add, [x, y, x], n * 768)
+        w.fence()
+        w.run(p.level_out, [x, e.n1, x], [768, 0, 0, 0, 0, 0, 0, 0], n, 1, 32)
+        w.fence()
+        w.all(p.thin, [x, h], n * 768)
+        w.fence()
+        w.weave(h, e.up, y, n)
+        w.fence()
+        w.all(p.gelu, [y, h], n * 2048)
+        w.fence()
+        w.weave(h, e.down, y, n)
+        w.fence()
+        w.all(p.add, [x, y, x], n * 768)
+        w.fence()
+        w.run(p.level_out, [x, e.n2, x], [768, 0, 0, 0, 0, 0, 0, 0], n, 1, 32)
+        w.fence()
+    }
+    w.all(p.thin, [x, h], n * 768)
+    // a softened copy of the letters, as whole numbers, for the processor
+    w.run(p.limp, [lx, lh], [(n * 512).to_i32(), 200, 512, 0, n.to_i32(), 0, 0, 0], (n * 512 + 255) / 256, 1, 256)
+    w.fence()
+    w.weave(h, e.out, y, n)
+    w.all(p.widen_half, [lh, ly], n * 512)
+    w.send()
+    w.wait()
+    let d = g.get(y, n * 512)
+    let sounds = e.tide.run(g.get(ly, n * 512), n)
+    for z in [x, h, y, q, k, v, tri, first, lx, lh, ly] { Metal.free(z.b) }
+    let t1 = std.sys.Clock.now()
+    // how long each sound lasts
+    let wide = beside_mood(d, mood, n)
+    for i in 0..3u64 {
+        let y = e.waves[i].run(wide, n)
+        let c = bend(e.calm[i].w, mood, e.calm[i].b)
+        for j in 0..n {
+            let s: f32 = 0.0
+            for k in 0..512u64 { s += y[j * 512 + k] }
+            let m = s / 512.0
+            let q: f32 = 0.0
+            for k in 0..512u64 { let a = y[j * 512 + k] - m; q += a * a }
+            let r = 1.0 / (q / 512.0 + 1.0e-5).sqrt()
+            for k in 0..512u64 { y[j * 512 + k] = (1.0 + c[k]) * (y[j * 512 + k] - m) * r + c[512 + k] }
+        }
+        wide = beside_mood(y, mood, n)
+    }
+    let l = e.last.run(wide, n)
+    let owner: Vec<u64> = []
+    for j in 0..n {
+        let s: f32 = 0.0
+        for a in bend(e.long_w, l[j * 512..j * 512 + 512], e.long_b) { s += squash(a) }
+        for _i in 0..std.num.max(1.0, std.num.min(100.0, (s / speed).round())).to_u64() { owner.push(j) }
+    }
+    let f = owner.len()
+    let en: Vec<f32> = Vec.with_capacity<f32>(f * 640)
+    let asr: Vec<f32> = Vec.with_capacity<f32>(f * 512)
+    for j in owner { more(mut en, wide[j * 640..j * 640 + 640]); more(mut asr, sounds[j * 512..j * 512 + 512]) }
+    let shared = e.shared.run(en, f)
+    let t2 = std.sys.Clock.now()
+    // the style of every stage: the first six knots follow the mood, the rest the look
+    let st: Vec<f32> = []
+    let at: Vec<u64> = []
+    for i in 0..e.coats.len() { at.push(st.len()); more(mut st, bend(e.coats[i].w, if i < 12 { mood } else { look }, e.coats[i].b)) }
+    let long = f * 120 + 1
+    let t = Loom { h: g.buffer((long + 64) * 64), p: g.buffer(std.num.max(f * 2 + 2, 256) * 1090), m: g.buffer(2180), y: g.buffer((long + 64) * 128), z: g.buffer(f * 2 * 1024), s: g.load(st), at }
+    let a = g.load(shared)
+    let b = g.buffer(f * 2 * 512)
+    let c = g.buffer(f * 2 * 512)
+    let hz = g.buffer(f * 2)
+    let vol = g.buffer(f * 2)
+    let w1 = g.work()
+    for which in 0..2u64 {
+        let ks = if which == 0 { e.tune } else { e.loud }
+        let _ = w1.knot(t, ks[0], a, b, f)
+        let _ = w1.knot(t, ks[1], b, c, f)
+        let _ = w1.knot(t, ks[2], c, b, f * 2)
+        w1.all(p.thin, [b, t.h], f * 512)
+        w1.fence()
+        w1.weave(t.h, if which == 0 { e.tune_out } else { e.loud_out }, if which == 0 { hz } else { vol }, f * 2)
+        w1.fence()
+    }
+    w1.send()
+    w1.wait()
+    let pitch = g.get(hz, f * 2)
+    let level = g.get(vol, f * 2)
+    for z in [a, b, c, hz, vol] { Metal.free(z.b) }
+    let t3 = std.sys.Clock.now()
+    // the turns of the hum are counted here, where numbers are long enough
+    let turns: Vec<f32> = []
+    let so_far: f64 = 0.0
+    for v in pitch { let step = v.to_f64() * 300.0 / 24000.0; so_far += step; turns.push((so_far - so_far.floor()).to_f32()); turns.push(step.to_f32()); turns.push(v); turns.push(0.0) }
+    let slow: Vec<f32> = []
+    let head: Vec<f32> = Vec.with_capacity<f32>(f * 514)
+    for i in 0..f {
+        let u = one_of(pitch, i, e.f0, e.f0b)
+        let v = one_of(level, i, e.nn, e.nnb)
+        more(mut head, asr[i * 512..i * 512 + 512]); head.push(u); head.push(v); slow.push(u); slow.push(v)
+    }
+    let long_ = f * 600
+    let rows = f * 120 + 1
+    let x = g.buffer(rows * 128 + 4096)
+    let r = g.buffer(rows * 128 + 4096)
+    let all = g.buffer(rows * 128 + 4096)
+    let nz = g.buffer(rows * 128)
+    let bars = g.buffer((rows + 8) * 11)
+    let wave = g.buffer(long_)
+    let out = g.buffer(long_)
+    let ph = g.load(turns)
+    let hd = g.load(head)
+    let as_ = g.load(asr)
+    let sl = g.load(slow)
+    let tail = g.buffer(f * 66)
+    let w2 = g.work()
+    w2.spread(p.hum, [ph, e.hum, wave], long_, f * 2, if Metal.getenv(c"VOCE_SENZA_FIATO") == 0 { 0 } else { 1 }, 0)
+    w2.all(p.thin, [as_, t.h], f * 512)
+    w2.fence()
+    w2.run(p.tones, [wave, bars], [(rows + 6).to_i32(), long_.to_i32(), rows.to_i32(), 3, 0, 0, 0, 0], (rows + 6 + 31) / 32, 1, 32)
+    w2.weave(t.h, e.res, r, f)
+    w2.fence()
+    w2.spread(p.beside, [r, sl, tail], f * 66, 64, 2, 0)
+    w2.fence()
+    let _ = w2.knot(t, e.enc, hd, x, f)
+    for i in 0..4u64 {
+        w2.spread(p.beside, [x, tail, r], f * 1090, 1024, 66, 0)
+        w2.fence()
+        let _ = w2.knot(t, e.dec[i], r, x, f)
+    }
+    let m = f * 2
+    for i in 0..2u64 {
+        let c = e.ups[i].c
+        let o = c / 2
+        let s = if i == 0 { 10u64 } else { 6 }
+        // the sound so far, a step finer
+        w2.run(p.limp, [x, t.h], [((m + 2) * c).to_i32(), 100, c.to_i32(), 1, m.to_i32(), 0, 0, 0], ((m + 2) * c + 255) / 256, 1, 256)
+        w2.fence()
+        w2.weave(t.h, e.ups[i], r, m + 1)
+        w2.fence()
+        // the hum, seen at this step
+        let to = if i == 0 { m * s } else { m * s + 1 }
+        if i == 0 { w2.mulh(bars, e.breath[0].w, nz, e.breath[0].b, to, 264, 256, 132) } else { w2.weave(bars.plus(33), e.breath[1], nz, to) }
+        w2.fence()
+        w2.loops(t, e.breath_res[i], nz, to)
+        // the first row mirrored where one more is needed
+        if i == 1 { w2.all(p.copy, [r.plus(4 * o), r.plus(2 * o)], o); w2.fence() }
+        w2.all(p.add, [r.plus((if i == 0 { 5 } else { 2 }) * o), nz, x], to * o)
+        w2.fence()
+        m = to
+        for j in 0..3u64 {
+            w2.all(p.copy, [x, r], m * o)
+            w2.fence()
+            w2.loops(t, e.loops[i * 3 + j], r, m)
+            if j == 0 { w2.all(p.copy, [r, all], m * o) } else { w2.all(p.add, [all, r, all], m * o) }
+            w2.fence()
+        }
+        w2.spread(p.third, [all, x], m * o, 0, 0, 0)
+        w2.fence()
+    }
+    w2.run(p.limp, [x, t.h], [((m + 6) * 128).to_i32(), 10, 128, 3, m.to_i32(), 0, 0, 0], ((m + 6) * 128 + 255) / 256, 1, 256)
+    w2.fence()
+    w2.weave(t.h, e.post, r, m)
+    w2.fence()
+    w2.spread(p.bloom, [r, out], long_, m, 0, 0)
+    w2.send()
+    w2.wait()
+    let sound = g.get(out, long_)
+    for z in [x, r, all, nz, bars, wave, out, ph, hd, as_, sl, tail, t.h, t.p, t.m, t.y, t.z, t.s] { Metal.free(z.b) }
+    if tell { let u = std.sys.Clock.now(); line("  $n segni, $f passi: senso ${(t1 - t0) / 1000} ritmo ${(t2 - t1) / 1000} tono ${(t3 - t2) / 1000} suono ${(u - t3) / 1000} us, scheda ${(w2.spent() * 1.0e6).to_u64()}") }
+    Metal.drain(pool)
+    sound
+}
+
+fn one_of(v: [f32], i: u64, k: [f32], b: f32) -> f32 { (if i > 0 { v[i * 2 - 1] * k[0] } else { 0.0 }) + v[i * 2] * k[1] + v[i * 2 + 1] * k[2] + b }
+
+fn beside_mood(d: [f32], mood: [f32], n: u64) -> Vec<f32> { let v: Vec<f32> = Vec.with_capacity<f32>(n * 640); for i in 0..n { more(mut v, d[i * 512..i * 512 + 512]); more(mut v, mood) }; v }
+
+fn Work.room(w: Work, a: u64, b: u64, c: u64) needs { Metal } { let s = sel(c"setThreadgroupMemoryLength:atIndex:"); let _ = Metal.m2(w.e, s, a, 0); let _ = Metal.m2(w.e, s, b, 1); let _ = Metal.m2(w.e, s, c, 2) }
+
+/// The numbers of a ready voice.
+fn read_voice(path: str) -> Vec<f32> needs { Metal } fails { std.Malformed } {
+    let f = File.open(path)?
+    let n = le(f.bytes(0, 8), 0, 8)
+    if f.len < 8 + n + 522240 { fail std.Malformed { at: 0 } }
+    let v = Vec.filled<f32>(130560, 0.0)
+    let _ = Metal.get_floats(mut v, f.base + 8 + n, 522240)
+    v
+}
+
+/// y = w * x + b, with a row of w for each result.
+fn bend(w: [f32], x: [f32], b: [f32]) -> Vec<f32> needs { Metal } {
+    let y = Vec.with_capacity<f32>(b.len())
+    more(mut y, b)
+    Metal.times(101, 111, b.len().to_i32(), x.len().to_i32(), 1.0, w, x.len().to_i32(), x, 1, 1.0, mut y, 1)
+    y
+}

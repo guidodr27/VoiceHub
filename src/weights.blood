@@ -1,0 +1,85 @@
+namespace voce
+
+/// A file seen as memory: the card reads the weights straight from it, nothing is copied or widened.
+@derive(Copy)
+struct File { base: u64, len: u64 }
+
+fn File.open(path: str) -> File needs { Metal } fails { std.Malformed } {
+    let fd: i32 = 0
+    provide { std.mem.Arena } { fd = Metal.open(std.ffi.CStr.from_str(path)?, 0) }
+    if fd < 0 { stop("cannot open $path") }
+    let len = Metal.seek(fd, 0, 2).to_u64()
+    let base = Metal.map(0, len, 1, 1, fd, 0)
+    let _ = Metal.close(fd)
+    if base == std.u64.MAX { stop("cannot map $path") }
+    File { base, len }
+}
+
+fn File.bytes(f: File, at: u64, n: u64) -> Vec<u8> needs { Metal } {
+    if at + n > f.len { stop("file shorter than expected") }
+    let v = Vec.filled<u8>(n, 0)
+    let _ = Metal.get_bytes(mut v, f.base + at, n)
+    v
+}
+
+/// The named weights of the model. A card can see only so much memory at once (little more than 4 GB on a Mac with 8),
+/// so the file is seen through as many windows as it takes, with every table whole in one of them.
+struct Weights { b: Vec<u64>, at: Map<str, At> }
+
+/// `apart`: every table gets a window of its own, so that the card holds in memory only those it uses.
+fn Weights.open(g: Gpu, path: str, apart: bool) -> Weights needs { Metal } fails { std.Malformed, std.json.Bad } {
+    let f = File.open(path)?
+    let r = f.bytes(0, 8)
+    let n: u64 = 0
+    for i in 0..8u64 { n = n | (r[i].to_u64() << (i * 8)) }
+    let head = f.bytes(8, n)
+    let page: u64 = 16384
+    let forced = from_c(Metal.getenv(c"VOICEHUB_FINESTRA")).parse_u64() ?? 0
+    let most = (if forced > 0 { forced } else { Metal.m0(g.dev, sel(c"maxBufferLength")) }) / page * page
+    let end = (f.len + page - 1) / page * page
+    let names: Vec<str> = []
+    let spans: Vec<[u64; 2]> = []
+    match std.json.Value.parse_bytes(head)? {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if values[i].get_view("data_offsets") is .Some(o) { if o.at_view(0) is .Some(q) { if o.at_view(1) is .Some(z) { names.push(keys[i].clone()); spans.push([8 + n + (q.as_u64() ?? 0), 8 + n + (z.as_u64() ?? 0)]) } } }
+        }
+        _ => stop("weights file without a table")
+    }
+    let b: Vec<u64> = []
+    let at: Map<str, At> = Map.new()
+    if apart {
+        for i in 0..names.len() {
+            let s = spans[i]
+            let a = s[0] / page * page
+            let seen = Metal.m4(g.dev, sel(c"newBufferWithBytesNoCopy:length:options:deallocator:"), f.base + a, (s[1] - a + page - 1) / page * page, 0, 0)
+            if seen == 0 { stop("the card cannot see the weights") }
+            b.push(seen)
+            at.insert(names[i].clone(), At { b: seen, o: s[0] - a })
+        }
+        return Weights { b, at }
+    }
+    let left = names.len()
+    let done = Vec.filled<bool>(left, false)
+    let from: u64 = 0
+    while left > 0 {
+        let to = std.num.min(end, from + most)
+        let seen = Metal.m4(g.dev, sel(c"newBufferWithBytesNoCopy:length:options:deallocator:"), f.base + from, to - from, 0, 0)
+        if seen == 0 { stop("the card cannot see the weights") }
+        b.push(seen)
+        let next = end
+        for i in 0..names.len() {
+            let s = spans[i]
+            if done[i] { continue }
+            if s[1] <= to { done[i] = true; at.insert(names[i].clone(), At { b: seen, o: s[0] - from }); left -= 1 } else { next = std.num.min(next, s[0]) }
+        }
+        if left > 0 && next / page * page <= from { stop("a table of the model is too large for this card") }
+        from = next / page * page
+    }
+    Weights { b, at }
+}
+
+fn Weights.get(w: Weights, name: str) -> At needs { Metal } {
+    let o = w.at.lookup(name)
+    if o.is_none() { stop("no weight called $name") }
+    o ?? At { b: 0 }
+}

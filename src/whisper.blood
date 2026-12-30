@@ -1,0 +1,412 @@
+namespace voce
+
+/// Whisper: one ear for 99 languages, read from its own packed file.
+struct Floor { n0: At, q: At, qb: At, k: At, v: At, vb: At, o: At, ob: At, n1: At, up: At, ub: At, down: At, db: At }
+
+/// The writing side looks at its own words and then at the sound.
+struct Pen { own: Floor, n: At, q: At, qb: At, k: At, v: At, vb: At, o: At, ob: At }
+
+struct Whisper {
+    g: Gpu, enc: Vec<Floor>, dec: Vec<Pen>, c1: At, b1: At, c2: At, b2: At, last: At, first: At, places: Vec<f32>, seats: Vec<f32>, table: At, tab: Vec<u8>
+    piece: Vec<Vec<u8>>, mel: Vec<f32>, waves: Vec<f32>
+}
+
+const HER: u64 = 1280
+const EOT: u64 = 50257
+const SOT: u64 = 50258
+const LANG: u64 = 50259
+const WRITE: u64 = 50360
+const SILENT: u64 = 50363
+const PLAIN: u64 = 50364
+const HERS: u64 = 51866
+/// Languages in the order the model numbers them.
+const TONGUES: str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue"
+
+struct Loaded { a: At, kind: u64, n: u64 }
+
+fn Loaded.floats(l: Loaded, g: Gpu) -> Vec<f32> needs { Metal } {
+    if l.kind == 0 { return g.get(l.a, l.n) }
+    let raw = Vec.filled<u8>(l.n * 2, 0)
+    let _ = Metal.get_bytes(mut raw, g.addr(l.a), l.n * 2)
+    let out: Vec<f32> = Vec.with_capacity<f32>(l.n)
+    for i in 0..l.n { out.push(std.f16.from_bits(le(raw, i * 2, 2).to_u16()).to_f32()) }
+    out
+}
+
+fn find(all: Map<str, Loaded>, name: str) -> Loaded needs { Metal } {
+    let l = all.lookup(name)
+    if l.is_none() { stop("no weight called $name") }
+    l ?? Loaded { a: At { b: 0 }, kind: 0, n: 0 }
+}
+
+fn Gpu.gain(g: Gpu, all: Map<str, Loaded>, name: str) -> At needs { Metal } {
+    let v = find(all, "$name.weight").floats(g)
+    v.append_copy(find(all, "$name.bias").floats(g))
+    g.load(v)
+}
+
+fn layer_of(g: Gpu, all: Map<str, Loaded>, p: str) -> Floor needs { Metal } {
+    Floor {
+        n0: g.gain(all, "$p.attn_ln"), q: find(all, "$p.attn.query.weight").a, qb: g.load(find(all, "$p.attn.query.bias").floats(g)), k: find(all, "$p.attn.key.weight").a, v: find(all, "$p.attn.value.weight").a, vb: g.load(find(all, "$p.attn.value.bias").floats(g))
+        o: find(all, "$p.attn.out.weight").a, ob: g.load(find(all, "$p.attn.out.bias").floats(g)), n1: g.gain(all, "$p.mlp_ln"), up: find(all, "$p.mlp.0.weight").a, ub: g.load(find(all, "$p.mlp.0.bias").floats(g)), down: find(all, "$p.mlp.2.weight").a, db: g.load(find(all, "$p.mlp.2.bias").floats(g))
+    }
+}
+
+fn Whisper.open(g: Gpu, path: str) -> Whisper needs { Metal } fails { std.Malformed } {
+    let f = File.open(path)?
+    let w = Walk { b: f.bytes(0, std.num.min(f.len, 4 << 20)), p: 4 }
+    let form: Vec<u64> = []
+    for _i in 0..11u64 { form.push(w.num(4)) }
+    // only the turbo shape: the one worth having
+    if form[0] != HERS || form[2] != HER || form[4] != 32 || form[8] != 4 || form[9] != 128 { fail std.Malformed { at: 4 } }
+    let rows = w.num(4)
+    let cols = w.num(4)
+    let mel: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+    for _i in 0..rows * cols { mel.push(std.f32.from_bits(w.num(4).to_u32())) }
+    let piece: Vec<Vec<u8>> = []
+    for _i in 0..w.num(4) { let n = w.num(4); piece.push(w.b.slice(w.p, w.p + n)); w.p += n }
+    let all: Map<str, Loaded> = Map.new()
+    let at = w.p
+    // the tables start at any byte in the file, the card wants them in line: they are moved once
+    let one = g.buffer(f.len / 4 + 16384)
+    let top: u64 = 0
+    while at + 12 < f.len {
+        let h = f.bytes(at, std.num.min(256, f.len - at))
+        let d = le(h, 0, 4)
+        let l = le(h, 4, 4)
+        let kind = le(h, 8, 4)
+        let n: u64 = 1
+        for i in 0..d { n = n * le(h, 12 + i * 4, 4) }
+        let name = std.text.from_utf8(h.slice(12 + d * 4, 12 + d * 4 + l)) ?? ""
+        at += 12 + d * 4 + l
+        let size = if kind == 0 { n * 4 } else if kind == 1 { n * 2 } else if kind == 6 { n / 32 * 22 } else { fail std.Malformed { at } }
+        if at + size > f.len { fail std.Malformed { at } }
+        let _ = Metal.move_bytes(g.addr(one) + top, f.base + at, size)
+        all.insert(name, Loaded { a: At { b: one.b, o: top }, kind, n })
+        top += (size + 63) / 64 * 64
+        at += size
+    }
+    let enc: Vec<Floor> = []
+    for i in 0..32u64 { enc.push(layer_of(g, all, "encoder.blocks.$i")) }
+    let dec: Vec<Pen> = []
+    for i in 0..4u64 {
+        let p = "decoder.blocks.$i"
+        dec.push(Pen {
+            own: layer_of(g, all, p), n: g.gain(all, "$p.cross_attn_ln"), q: find(all, "$p.cross_attn.query.weight").a, qb: g.load(find(all, "$p.cross_attn.query.bias").floats(g)), k: find(all, "$p.cross_attn.key.weight").a
+            v: find(all, "$p.cross_attn.value.weight").a, vb: g.load(find(all, "$p.cross_attn.value.bias").floats(g)), o: find(all, "$p.cross_attn.out.weight").a, ob: g.load(find(all, "$p.cross_attn.out.bias").floats(g))
+        })
+    }
+    let c1 = g.buffer(HER * 128 * 3 / 2)
+    let c2 = g.buffer(HER * HER * 3 / 2)
+    let k = g.work()
+    k.run(g.p.relay, [find(all, "encoder.conv1.weight").a, c1], [(HER * 384).to_i32(), 128, 0, 0, 0, 0, 0, 0], (HER * 384 + 255) / 256, 1, 256)
+    k.run(g.p.relay, [find(all, "encoder.conv2.weight").a, c2], [(HER * HER * 3).to_i32(), HER.to_i32(), 0, 0, 0, 0, 0, 0], (HER * HER * 3 + 255) / 256, 1, 256)
+    k.send()
+    k.wait()
+    // each moment of 400 samples against 201 waves, already shaped by the window
+    let waves: Vec<f32> = Vec.with_capacity<f32>(400 * 402)
+    for i in 0..400u64 {
+        let win = 0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / 400.0).cos()
+        for j in 0..402u64 { let a = 2.0 * std.f64.PI * ((i * (j % 201)) % 400).to_f64() / 400.0; waves.push((win * if j < 201 { a.cos() } else { a.sin() }).to_f32()) }
+    }
+    let t = find(all, "decoder.token_embedding.weight")
+    let tab = Vec.filled<u8>(HERS * 880, 0)
+    let _ = Metal.get_bytes(mut tab, g.addr(t.a), HERS * 880)
+    Whisper {
+        g, enc, dec, c1, b1: g.load(find(all, "encoder.conv1.bias").floats(g)), c2, b2: g.load(find(all, "encoder.conv2.bias").floats(g)), last: g.gain(all, "encoder.ln_post"), first: g.gain(all, "decoder.ln")
+        places: find(all, "encoder.positional_embedding").floats(g), seats: find(all, "decoder.positional_embedding").floats(g), table: t.a, tab, piece, mel, waves
+    }
+}
+
+/// How loud 128 bands are every 10 ms, for `rows` moments; past the end of the sound there is silence.
+fn Whisper.bands(e: Whisper, x: [f32], rows: u64) -> Vec<f32> needs { Metal } {
+    let real = std.num.min(x.len() / 160 + 2, rows)
+    let cut: Vec<f32> = Vec.with_capacity<f32>(real * 400)
+    for r in 0..real {
+        for i in 0..400u64 {
+            let p = r * 160 + i
+            // the start is seen in a mirror
+            let q = if p >= 200 { p - 200 } else { 200 - p }
+            cut.push(if q < x.len() { x[q] } else { 0.0 })
+        }
+    }
+    let z = Vec.filled<f32>(real * 402, 0.0)
+    Metal.many(101, 111, 111, real.to_i32(), 402, 400, 1.0, cut, 400, e.waves, 402, 0.0, mut z, 402)
+    let pow: Vec<f32> = Vec.with_capacity<f32>(real * 201)
+    for r in 0..real { for k in 0..201u64 { let a = z[r * 402 + k]; let b = z[r * 402 + 201 + k]; pow.push(a * a + b * b) } }
+    let m = Vec.filled<f32>(real * 128, 0.0)
+    Metal.many(101, 111, 112, real.to_i32(), 128, 201, 1.0, pow, 201, e.mel, 201, 0.0, mut m, 128)
+    let top: f32 = -10.0
+    for i in 0..m.len() { m[i] = std.num.max(m[i], 1.0e-10).ln() / 2.302585092994046; if m[i] > top { top = m[i] } }
+    let out: Vec<f32> = Vec.with_capacity<f32>(rows * 128)
+    for i in 0..rows * 128 { out.push((std.num.max(if i < m.len() { m[i] } else { -10.0 }, top - 8.0) + 4.0) / 4.0) }
+    out
+}
+
+/// What the writing side needs of a piece of sound, for each of its four layers.
+struct Seen { k: At, v: At, n: u64, own_k: At, own_v: At }
+
+fn Seen.free(s: Seen) needs { Metal } { for a in [s.k, s.v, s.own_k, s.own_v] { Metal.free(a.b) } }
+
+fn Work.mulh(w: Work, x: At, t: At, y: At, b: At, m: u64, k: u64, n: u64, step: u64) needs { Metal } { w.run(w.g.p.mulh, [x, t, y, b], [m.to_i32(), k.to_i32(), n.to_i32(), step.to_i32()], (n + 31) / 32, (m + 31) / 32, 32) }
+
+fn Work.unpack(w: Work, from: At, y: At, n: u64, k: u64) needs { Metal } { w.run(w.g.p.unpack50, [from, y], [n.to_i32(), k.to_i32(), 0, 0, 0, 0, 0, 0], n, 1, 32) }
+
+fn Work.level_of(w: Work, x: At, by: At, y: At, rows: u64) needs { Metal } { w.run(w.g.p.level, [x, by, y], [HER.to_i32(), 0, 0, 0, 0, 0, 0, 0], rows, 1, 32) }
+
+/// Listens to a stretch of `n` moments of 20 ms.
+fn Whisper.grasp(e: Whisper, bands: [f32], n: u64) -> Seen needs { Metal } {
+    let g = e.g
+    let p = g.p
+    let pool = Metal.pool()
+    let room = (n + 63) / 64 * 64
+    // one empty row before and after, where the first steps look
+    let raw: Vec<f32> = Vec.filled<f32>(128, 0.0)
+    more(mut raw, bands)
+    raw.append_copy(Vec.filled<f32>(128 * 65, 0.0))
+    let sound = g.load(raw)
+    let x = g.buffer(room * HER)
+    let a = g.buffer((n * 2 + 66) * HER)
+    let b = g.buffer((n * 2 + 66) * HER)
+    let big = g.buffer(room * HER * 4)
+    // the halves cannot take the place of the reals they come from: one lane would write over what another has yet to read
+    let soft = g.buffer(room * HER * 2)
+    let q = g.buffer(room * HER)
+    let k = g.buffer(room * HER)
+    let v = g.buffer(room * HER)
+    let none = g.buffer(HER)
+    // questions, keys and values: the rows past the end stay empty
+    let tri = g.buffer(room * HER * 3 / 2)
+    let trik = tri.plus(room * HER / 2)
+    let triv = tri.plus(room * HER)
+    let t: Vec<At> = []
+    for _i in 0..3u64 { t.push(g.buffer(HER * HER / 2)) }
+    let t4 = g.buffer(HER * HER * 2)
+    let t5 = g.buffer(HER * HER * 2)
+    let spots = g.load(e.places[0..n * HER])
+    let seen = Seen { k: g.buffer(4 * room * HER / 2), v: g.buffer(4 * room * HER / 2), n, own_k: g.buffer(4 * 448 * HER / 2), own_v: g.buffer(4 * 448 * HER / 2) }
+    let w = g.work()
+    w.all(p.thin, [sound, big], raw.len())
+    w.fence()
+    w.mulh(big, e.c1, b, e.b1, n * 2, 384, HER, 128)
+    w.fence()
+    w.all(p.gelu, [b, At { b: a.b, o: HER * 2 }], n * 2 * HER)
+    w.fence()
+    w.mulh(a, e.c2, x, e.b2, n, HER * 3, HER, HER * 2)
+    w.fence()
+    w.all(p.gelu, [x, a], n * HER)
+    w.fence()
+    w.all(p.widen_half, [a, x], n * HER)
+    w.fence()
+    w.all(p.add, [x, spots, x], n * HER)
+    let deep: u64 = 0
+    for l in e.enc {
+        // eight layers at a time: on slower cards one long piece of work would be cut off by the system
+        if deep > 0 && deep % 8 == 0 { w.send(); w = g.work() }
+        deep += 1
+        w.unpack(l.q, t[0], HER, HER)
+        w.unpack(l.k, t[1], HER, HER)
+        w.unpack(l.v, t[2], HER, HER)
+        w.unpack(l.up, t4, HER * 4, HER)
+        w.fence()
+        w.level_of(x, l.n0, a, n)
+        w.fence()
+        w.mulh(a, t[0], q, l.qb, n, HER, HER, HER)
+        w.mulh(a, t[1], k, none, n, HER, HER, HER)
+        w.mulh(a, t[2], v, l.vb, n, HER, HER, HER)
+        w.fence()
+        w.all(p.thin, [q, tri], n * HER)
+        w.all(p.thin, [k, trik], n * HER)
+        w.all(p.thin, [v, triv], n * HER)
+        w.unpack(l.o, t[0], HER, HER)
+        w.unpack(l.down, t5, HER, HER * 4)
+        w.fence()
+        let set = sel(c"setThreadgroupMemoryLength:atIndex:")
+        let _ = Metal.m2(w.e, set, 8192, 0)
+        let _ = Metal.m2(w.e, set, 4096, 1)
+        let _ = Metal.m2(w.e, set, 8192, 2)
+        w.run(p.gaze, [tri, trik, triv, a], [n.to_i32(), HER.to_i32(), 0, 0, 0, 0, 0, 0], 20, (n + 31) / 32, 32)
+        w.fence()
+        w.mulh(a, t[0], b, l.ob, n, HER, HER, HER)
+        w.fence()
+        w.all(p.add, [x, b, x], n * HER)
+        w.fence()
+        w.level_of(x, l.n1, a, n)
+        w.fence()
+        w.mulh(a, t4, big, l.ub, n, HER, HER * 4, HER)
+        w.fence()
+        w.all(p.gelu, [big, soft], n * HER * 4)
+        w.fence()
+        w.mulh(soft, t5, b, l.db, n, HER * 4, HER, HER * 4)
+        w.fence()
+        w.all(p.add, [x, b, x], n * HER)
+        w.fence()
+    }
+    w.level_of(x, e.last, a, n)
+    w.fence()
+    for i in 0..4u64 {
+        w.unpack(e.dec[i].k, t[0], HER, HER)
+        w.unpack(e.dec[i].v, t[1], HER, HER)
+        w.fence()
+        w.mulh(a, t[0], k, none, n, HER, HER, HER)
+        w.mulh(a, t[1], v, e.dec[i].vb, n, HER, HER, HER)
+        w.fence()
+        w.all(p.thin, [k, seen.k.plus(i * room * HER / 2)], n * HER)
+        w.all(p.thin, [v, seen.v.plus(i * room * HER / 2)], n * HER)
+        w.fence()
+    }
+    w.send()
+    w.wait()
+    if g_talks() { line("  listening to $n moments: ${(w.spent() * 1.0e6).to_u64()} us") }
+    for z in [sound, x, a, b, tri, big, soft, q, k, v, none, t[0], t[1], t[2], t4, t5, spots] { Metal.free(z.b) }
+    Metal.drain(pool)
+    seen
+}
+
+/// The five-bit numbers behind a piece of text.
+fn Whisper.meaning(e: Whisper, id: u64, seat: u64, mut out: Vec<f32>) {
+    for k in 0..40u64 {
+        let o = id * 880 + k * 22
+        let d = std.f16.from_bits(le(e.tab, o, 2).to_u16()).to_f32()
+        for i in 0..32u64 {
+            let low = (e.tab[o + 6 + i % 16] >> (i / 16 * 4).to_u8()) & 15
+            let bit = (e.tab[o + 2 + i / 8] >> (i % 8).to_u8()) & 1
+            out.push(((low | (bit << 4)).to_f32() - 16.0) * d + e.seats[seat * HER + k * 32 + i])
+        }
+    }
+}
+
+struct Slate { x: At, a: At, b: At, big: At, y: At, zero: At }
+
+/// How likely each piece is after `ids`, that follow `first` earlier ones.
+fn Whisper.next(e: Whisper, s: Seen, t: Slate, ids: [u64], first: u64) -> Vec<f32> needs { Metal } {
+    let g = e.g
+    let p = g.p
+    let n = ids.len()
+    let room = (s.n + 63) / 64 * 64
+    let x: Vec<f32> = Vec.with_capacity<f32>(n * HER)
+    for i in 0..n { e.meaning(ids[i], first + i, mut x) }
+    g.put(t.x, x)
+    let pool = Metal.pool()
+    let w = g.work()
+    for i in 0..4u64 {
+        let d = e.dec[i]
+        let l = d.own
+        let k = s.own_k.plus(i * 448 * HER / 2)
+        let v = s.own_v.plus(i * 448 * HER / 2)
+        w.level_of(t.x, l.n0, t.a, n)
+        w.fence()
+        w.pack50(l.q, l.qb, t.a, t.b, n, HER, HER)
+        w.pack50(l.k, t.zero, t.a, t.big, n, HER, HER)
+        w.pack50(l.v, l.vb, t.a, t.big.plus(n * HER), n, HER, HER)
+        w.fence()
+        w.add_row(t.b, l.qb, n, HER)
+        w.add_row(t.big.plus(n * HER), l.vb, n, HER)
+        w.fence()
+        w.all(p.thin, [t.big, k.plus(first * HER / 2)], n * HER)
+        w.all(p.thin, [t.big.plus(n * HER), v.plus(first * HER / 2)], n * HER)
+        w.fence()
+        w.run(p.glance, [t.b, k, v, t.a], [0, first.to_i32(), 1, 0, 0, 0, 0, 0], 20, n, 32)
+        w.fence()
+        w.step50(t, l.o, l.ob, n)
+        w.level_of(t.x, d.n, t.a, n)
+        w.fence()
+        w.pack50(d.q, d.qb, t.a, t.b, n, HER, HER)
+        w.fence()
+        w.add_row(t.b, d.qb, n, HER)
+        w.fence()
+        w.run(p.glance, [t.b, s.k.plus(i * room * HER / 2), s.v.plus(i * room * HER / 2), t.a], [0, s.n.to_i32(), 0, 0, 0, 0, 0, 0], 20, n, 32)
+        w.fence()
+        w.step50(t, d.o, d.ob, n)
+        w.level_of(t.x, l.n1, t.a, n)
+        w.fence()
+        w.pack50(l.up, l.ub, t.a, t.big, n, HER, HER * 4)
+        w.fence()
+        w.add_row(t.big, l.ub, n, HER * 4)
+        w.fence()
+        w.all(p.gelu, [t.big, t.a], n * HER * 4)
+        w.fence()
+        w.pack50(l.down, l.db, t.a, t.b, n, HER * 4, HER)
+        w.fence()
+        w.add_row(t.b, l.db, n, HER)
+        w.fence()
+        w.all(p.add, [t.x, t.b, t.x], n * HER)
+        w.fence()
+    }
+    w.level_of(t.x.plus((n - 1) * HER), e.first, t.a, 1)
+    w.fence()
+    w.pack50(e.table, t.zero, t.a, t.y, 1, HER, HERS)
+    w.send()
+    w.wait()
+    Metal.drain(pool)
+    g.get(t.y, HERS)
+}
+
+fn Work.pack50(w: Work, t: At, _b: At, x: At, y: At, m: u64, k: u64, n: u64) needs { Metal } { w.run(if m == 1 { w.g.p.p50one } else { w.g.p.p50many }, [x, t, y], [m.to_i32(), k.to_i32(), n.to_i32(), 176], (n + 3) / 4, (m + 7) / 8, 32) }
+
+/// Adds the same shifts to every row.
+fn Work.add_row(w: Work, y: At, b: At, m: u64, n: u64) needs { Metal } { for r in 0..m { w.all(w.g.p.add, [y.plus(r * n), b, y.plus(r * n)], n) } }
+
+/// x = x + (a * o + ob).
+fn Work.step50(w: Work, t: Slate, o: At, ob: At, n: u64) needs { Metal } {
+    w.pack50(o, ob, t.a, t.b, n, HER, HER)
+    w.fence()
+    w.add_row(t.b, ob, n, HER)
+    w.fence()
+    w.all(w.g.p.add, [t.x, t.b, t.x], n * HER)
+    w.fence()
+}
+
+fn best_of(y: [f32], from: u64, to: u64) -> u64 { let b = from; for i in from..to { if y[i] > y[b] { b = i } }; b }
+
+/// How likely one piece is among all.
+fn share(y: [f32], id: u64) -> f64 { let top = y[best_of(y, 0, y.len())]; let s: f64 = 0.0; for v in y { s += (v - top).to_f64().exp() }; (y[id] - top).to_f64().exp() / s }
+
+/// The words of one stretch, half a minute at most. `tongue` is a language as "it", or "" to let the model tell.
+fn Whisper.part(e: Whisper, x: [f32], tongue: str, whole: bool) -> str needs { Metal } {
+    // the model expects 30 seconds: what follows the sound only needs to be long enough to look like silence
+    let n = if whole { 1500 } else { std.num.min(1500, (x.len() + 319) / 320 + 256) }
+    let s = e.grasp(e.bands(x, n * 2), n)
+    let g = e.g
+    let t = Slate { x: g.buffer(4 * HER), a: g.buffer(4 * HER * 4), b: g.buffer(4 * HER * 4), big: g.buffer(4 * HER * 4), y: g.buffer(HERS + 8), zero: g.buffer(HER) }
+    let y = e.next(s, t, [SOT], 0)
+    let quiet = share(y, SILENT)
+    let said = best_of(y, LANG, LANG + 100)
+    let all = TONGUES.split(" ")
+    for i in 0..all.len() { if all[i] == tongue { said = LANG + i } }
+    y = e.next(s, t, [said, WRITE, PLAIN], 1)
+    let out: Vec<u64> = []
+    let sure: f64 = 0.0
+    let most = std.num.min(440, x.len() / 1600 + 24)
+    while out.len() < most {
+        // no blank or end before the first word, no marks other than words
+        if out.is_empty() { y[220] = -1.0e9; y[EOT] = -1.0e9 }
+        let id = best_of(y, 0, EOT + 1)
+        sure += share(y, id).ln()
+        if id == EOT { break }
+        out.push(id)
+        // the same few words over and over: it has lost the thread
+        let k: u64 = 1
+        let stuck = false
+        while k <= 12 && k * 4 <= out.len() { let same = true; for i in 0..k * 3 { if out[out.len() - 1 - i] != out[out.len() - 1 - i - k] { same = false } }; if same && (k > 2 || k * 6 <= out.len()) { stuck = true; out.truncate(out.len() - k * 3); break }; k += 1 }
+        if stuck { break }
+        y = e.next(s, t, [id], 3 + out.len())
+    }
+    s.free()
+    for z in [t.x, t.a, t.b, t.big, t.y, t.zero] { Metal.free(z.b) }
+    if quiet > 0.6 && sure / (out.len() + 1).to_f64() < -1.0 { return "" }
+    let raw: Vec<u8> = []
+    for i in out { raw.append_copy(e.piece[i]) }
+    std.text.from_utf8_lossy(raw).trim().clone()
+}
+
+fn Whisper.write(e: Whisper, x: [f32], tongue: str) -> str needs { Metal } {
+    let out = ""
+    let c = cuts(x)
+    for i in 0..c.len() - 1 {
+        if c[i + 1] - c[i] < 1600 { continue }
+        let part = e.part(x[c[i]..std.num.min(c[i + 1], c[i] + 480000)], tongue, false)
+        if !part.is_empty() { if !out.is_empty() { out.push(" ") }; out.push(part) }
+    }
+    out
+}

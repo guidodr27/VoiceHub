@@ -1,0 +1,589 @@
+namespace voce
+
+/// The app's window. Blood's own `ui` kit draws it whole; only the sheets to write on are the system's.
+/// `sel` holds what is chosen in every list, by the number of the list; `open` is the list open now.
+struct Win {
+    page: u64, open: u64, sel: Vec<u64>, asked: Vec<Doubt>, dressed: bool, win: u64, sheet: Paper, clicks: u64, back: u64, orders: Vec<u64>, closed: bool, front: bool, leave: bool
+    names: Vec<Named>, rows: Vec<Row>, more: u64, note: str, part: f32, busy: bool, ready: bool, vox: bool, light: bool, bare: bool, last: str, again: u64, draft: str
+    sound: u64, playing: str, heard: f32, booth: Booth, page_: Page, store: Store, sign: Sign, seen: u64, beat: u64
+}
+
+/// The pages, in their order.
+const READING: u64 = 0
+const VOICES: u64 = 1
+const DICTATING: u64 = 2
+const MODELS: u64 = 3
+
+/// The numbers of the lists: the five of a new voice go from MAKING on.
+const L_VOICE: u64 = 1
+const L_GRADE: u64 = 2
+const L_TAKES: u64 = 3
+const L_KEY: u64 = 4
+const L_EAR: u64 = 5
+const L_TONGUE: u64 = 6
+const MAKING: u64 = 7
+
+/// The numbers of the lines to write in.
+const F_NAME: u64 = 0
+const F_TITLE: u64 = 1
+const F_HOW: u64 = 2
+
+/// Everything a person can do in the window, and the clock.
+enum Msg {
+    Tick, Close, Quit, Away
+    Page { at: u64 }, Menu { id: u64 }, Pick { id: u64, at: u64 }, Typed { id: u64, change: ui.FieldChange }, Yes, No
+    Go, Stop, Folder, Older, Play { path: str, id: str }, Show { id: str }
+    Tab { at: u64 }, Rec, File, May, Proof, Make, Best { at: u64 }, Keep, Save, Use { name: str }, Bin { name: str }
+    Talk, Clean, Sound, Wipe, Grant, Copy { text: str }
+    Bring { id: str }, About { id: str }, Credits
+}
+
+/// A question before doing `what`.
+struct Doubt { what: str, title: str, detail: str, yes: str }
+
+/// A voice of the list. `own` is the file of a ready voice of Kokoro.
+struct Named { name: str, wav: str, text: str, own: str }
+
+/// What the threads share with the window.
+struct Shared { home: str, res: str, probe: str, depot: std.sync.Mutex<Depot>, jobs: std.sync.Channel<Job>, board: std.sync.Mutex<Board>, watch: Watch, talk: std.sync.Mutex<Talk> }
+
+fn cls(c: std.ffi.CStr) -> u64 needs { Metal } { Metal.class_of(c) }
+
+/// A text of the system; never fails, a text it cannot hold becomes empty.
+fn tx(s: str) -> u64 needs { Metal } { ns(s.replace("\0", "")) ?? 0 }
+
+fn from_ns(o: u64) -> str needs { Metal } { if o == 0 { "" } else { Metal.chars(o, sel(c"UTF8String")).to_str() ?? "" } }
+
+/// Puts a control in its place; `stick` says which edges move with the window.
+fn put(parent: u64, o: u64, r: Rect, stick: u64) needs { Metal } {
+    let _ = Metal.framed(o, sel(c"setFrame:"), r)
+    let _ = Metal.m1(o, sel(c"setAutoresizingMask:"), stick)
+    let _ = Metal.m1(parent, sel(c"addSubview:"), o)
+}
+
+fn entry(menu: u64, s: str, action: std.ffi.CStr, key: str) -> u64 needs { Metal } { Metal.m3(menu, sel(c"addItemWithTitle:action:keyEquivalent:"), tx(s), sel(action), tx(key)) }
+
+fn submenu(bar: u64, s: str) -> u64 needs { Metal } {
+    let m = Metal.m1(Metal.m0(cls(c"NSMenu"), sel(c"alloc")), sel(c"initWithTitle:"), tx(s))
+    let i = Metal.m0(Metal.m0(cls(c"NSMenuItem"), sel(c"alloc")), sel(c"init"))
+    let _ = Metal.m1(i, sel(c"setSubmenu:"), m)
+    let _ = Metal.m1(bar, sel(c"addItem:"), i)
+    m
+}
+
+const TAKES: [u64; 4] = [1, 2, 3, 6]
+const GRADES: [u64; 3] = [10, 16, 32]
+/// The seeds the channel has always used, in its order.
+const SEEDS: [u64; 6] = [21, 3, 8, 13, 34, 55]
+
+const WIDE: f32 = 980.0
+const HIGH: f32 = 700.0
+/// The empty edge of the pages, and where their own part begins.
+const EDGE: f32 = 28.0
+const TOP: f32 = 124.0
+/// The panel at the top of the page of voices.
+const PANEL: f32 = 240.0
+
+fn Win.new(home: str, sign: Sign, set: Talk) -> Win needs { Metal, std.sys.Fs } {
+    let sel = Vec.filled<u64>(MAKING + 5, 0)
+    sel[L_GRADE] = 1
+    sel[MAKING] = 1
+    sel[MAKING + 1] = 3
+    sel[MAKING + 4] = if italian() { 0 } else { 1 }
+    for i in 0..KEYS.len() { if KEYS[i] == set.key { sel[L_KEY] = i } }
+    sel[L_EAR] = set.ear
+    let i: u64 = 0
+    for c in OFFERED.split(" ") { if c == set.tongue { sel[L_TONGUE] = i }; i += 1 }
+    let none = Paper { box: 0, text: 0 }
+    Win {
+        page: READING, open: 0, sel, asked: [], dressed: false, win: 0, sheet: none, clicks: 0, back: 0, orders: [], closed: false, front: true, leave: false
+        names: [], rows: [], more: 40, note: "", part: 0.0, busy: false, ready: false, vox: false, light: false, bare: true, last: "", again: 0, draft: std.text.from_utf8_lossy(std.sys.Fs.read("$home/bozza.txt") ?? [])
+        sound: 0, playing: "", heard: 0.0, booth: Booth.new(none), page_: Page.new(sign), store: Store.new(), sign, seen: 0, beat: 0
+    }
+}
+
+/// Finds our window among those of the app, and adds what the kit does not have: the sheets, the menus, the sign in the menu bar.
+fn Win.dress(mut w: Win) needs { Metal } {
+    let app = Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication"))
+    let all = Metal.m0(app, sel(c"windows"))
+    for i in 0..Metal.m0(all, sel(c"count")) { let one = Metal.m1(all, sel(c"objectAtIndex:"), i); if from_ns(Metal.m0(one, sel(c"title"))) == "VoiceHub" { w.win = one } }
+    if w.win == 0 { return }
+    w.dressed = true
+    let _ = Metal.m1(app, sel(c"setAppearance:"), Metal.m1(cls(c"NSAppearance"), sel(c"appearanceNamed:"), tx("NSAppearanceNameDarkAqua")))
+    let _ = Metal.m1(w.win, sel(c"setTitleVisibility:"), 1)
+    w.clicks = Metal.m0(Metal.m0(cls(c"NSMutableArray"), sel(c"alloc")), sel(c"init"))
+    let menu = Metal.m0(Metal.m0(cls(c"NSMenu"), sel(c"alloc")), sel(c"init"))
+    let m0 = submenu(menu, "VoiceHub")
+    let _ = entry(m0, tr("Informazioni su VoiceHub", "About VoiceHub"), c"orderFrontStandardAboutPanel:", "")
+    let _ = entry(m0, tr("Nascondi VoiceHub", "Hide VoiceHub"), c"hide:", "h")
+    let _ = entry(m0, tr("Esci da VoiceHub", "Quit VoiceHub"), c"terminate:", "q")
+    let m1 = submenu(menu, tr("Modifica", "Edit"))
+    let _ = entry(m1, tr("Annulla", "Undo"), c"undo:", "z")
+    let _ = entry(m1, tr("Ripeti", "Redo"), c"redo:", "Z")
+    let _ = entry(m1, tr("Taglia", "Cut"), c"cut:", "x")
+    let _ = entry(m1, tr("Copia", "Copy"), c"copy:", "c")
+    let _ = entry(m1, tr("Incolla", "Paste"), c"paste:", "v")
+    let _ = entry(m1, tr("Seleziona tutto", "Select All"), c"selectAll:", "a")
+    // our own orders come back as the menu entry itself, dropped into `clicks`
+    let m2 = submenu(menu, tr("Voce", "Voice"))
+    w.orders = [entry(m2, tr("Genera", "Generate"), c"addObject:", "\r")]
+    for n in ["1", "2", "3", "4"] { w.orders.push(entry(m2, page_name(w.orders.len() - 1), c"addObject:", n)) }
+    for o in w.orders { let _ = Metal.m1(o, sel(c"setTarget:"), w.clicks) }
+    let m3 = submenu(menu, tr("Finestra", "Window"))
+    let _ = entry(m3, tr("Contrai", "Minimize"), c"performMiniaturize:", "m")
+    let _ = entry(m3, tr("Chiudi", "Close"), c"performClose:", "w")
+    let _ = Metal.m1(app, sel(c"setMainMenu:"), menu)
+    let v = Metal.m0(w.win, sel(c"contentView"))
+    w.sheet = Paper.open(v, 14.5, tr("Testo da leggere", "Text to read"))
+    w.sheet.write(w.draft)
+    w.booth.words = Paper.open(v, 13.0, tr("Parole dette nella registrazione", "Words said in the recording"))
+    // the menu bar keeps the app at hand when its window is closed
+    let item = Metal.keep(Metal.real(Metal.m0(cls(c"NSStatusBar"), sel(c"systemStatusBar")), sel(c"statusItemWithLength:"), -1.0))
+    let _ = Metal.m1(Metal.m0(item, sel(c"button")), sel(c"setImage:"), Metal.m2(cls(c"NSImage"), sel(c"imageWithSystemSymbolName:accessibilityDescription:"), tx("waveform"), tx("VoiceHub")))
+    let quick = Metal.m0(Metal.m0(cls(c"NSMenu"), sel(c"alloc")), sel(c"init"))
+    w.back = entry(quick, tr("Apri VoiceHub", "Open VoiceHub"), c"addObject:", "")
+    let _ = Metal.m1(w.back, sel(c"setTarget:"), w.clicks)
+    let _ = entry(quick, tr("Esci da VoiceHub", "Quit VoiceHub"), c"terminate:", "")
+    let _ = Metal.m1(item, sel(c"setMenu:"), quick)
+    let _ = Metal.m1(w.win, sel(c"setFrameAutosaveName:"), tx("VoiceHub 4"))
+    w.lay()
+    let _ = Metal.m1(w.win, sel(c"makeFirstResponder:"), w.sheet.text)
+}
+
+fn page_name(i: u64) -> str needs { Metal } { if i == READING { tr("Leggi", "Read") } else if i == VOICES { tr("Voci", "Voices") } else if i == DICTATING { tr("Detta", "Dictate") } else { tr("Modelli", "Models") } }
+
+/// How tall the sheet of the first page is in a window this tall.
+fn sheet_tall(h: f32) -> f32 { std.num.clamp((h - 352.0) * 0.56, 132.0f32, 340.0f32) }
+
+/// Keeps the sheets where the pages leave room for them.
+fn Win.lay(w: Win) needs { Metal } {
+    let r = Metal.frame(Metal.m0(w.win, sel(c"contentView")), sel(c"bounds"))
+    let wide = r.w.to_f32()
+    let free = w.asked.is_empty()
+    w.sheet.lay(free && w.page == READING, EDGE + 3.0, TOP + 3.0, wide - EDGE * 2.0 - 6.0, sheet_tall(r.h.to_f32()) - 6.0, r.h)
+    w.booth.words.lay(free && w.page == VOICES && w.booth.tab == 0, EDGE + 14.0 + 224.0, TOP + 44.0 + 14.0 + 68.0, wide - EDGE * 2.0 - 28.0 - 224.0, 96.0, r.h)
+}
+
+/// The whole window, as things are now.
+fn draw(w: Win, mut v: ui.View<Msg>) needs { Metal } {
+    let size = v.vp()
+    let wide = size.w - EDGE * 2.0
+    let root = v.style(ui.Style { bg: .Some(ink(NIGHT)), pad: ui.Insets { left: EDGE, top: 32.0, right: EDGE, bottom: 0.0 } })
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            v.row("head", ui.Box { h: px(44.0), gap: 10.0 }) { mut v =>
+                let st = v.style(ui.Style { font: mono(17.0), color: .Some(ink(STONE)), pad: ui.Insets { left: 0.0, top: 9.0, right: 0.0, bottom: 0.0 } })
+                wave(mut v, "mark", "cjzqgo", 1.0, 30.0, 40.0)
+                v.text("name", "VoiceHub", st)
+                v.space()
+                tabs(mut v, "pages", [page_name(0), page_name(1), page_name(2), page_name(3)], w.page, 14.0, 44.0, true)
+            }
+            ruled(mut v, "line")
+            gap(mut v, "g0", 14.0)
+            v.row("hint", ui.Box { h: px(18.0) }) { mut v => say(mut v, "w", fit(hint_of(w.page), 12.5, wide), 12.5, GREY) }
+            gap(mut v, "g1", 15.0)
+            if w.page == READING { reading(w, mut v, wide, size.h) }
+            else if w.page == VOICES { w.booth.draw(w, mut v, wide) }
+            else if w.page == DICTATING { w.page_.draw(w, mut v, wide) }
+            else { w.store.draw(mut v, wide) }
+        }
+        if w.open != 0 { v.on_click(Msg.Away); v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Away) }
+        if !w.asked.is_empty() { asking(mut v, w.asked[0]) }
+    }
+}
+
+fn hint_of(page: u64) -> str needs { Metal } {
+    if page == READING { tr("Ogni riga nuova è un respiro. Per una pausa più lunga scrivi [pause 500ms].", "Every new line is a breath. For a longer pause write [pause 500ms].") }
+    else if page == VOICES { tr("Copia una voce da una registrazione, o creane una nuova scegliendo com'è.", "Copy a voice from a recording, or create a new one by choosing what it is like.") }
+    else if page == DICTATING { tr("Il testo compare dove stai scrivendo, in ogni app. L'audio non esce dal Mac.", "Your words appear wherever you are writing, in any app. The sound never leaves this Mac.") }
+    else { tr("Scarichi solo quello che ti serve. Poi tutto funziona anche senza internet.", "Download only what you need. After that everything works offline.") }
+}
+
+/// The page that reads a text aloud.
+fn reading(w: Win, mut v: ui.View<Msg>, wide: f32, high: f32) needs { Metal } {
+    let paper = v.style(ui.Style { bg: .Some(ink(RAISE)), pad: ui.Insets.xy(17.0, 14.0) })
+    v.col("paper", ui.Box { h: px(sheet_tall(high)), style: paper }) { mut v =>
+        // under the question of a dialog the sheet steps aside, and its words are drawn in its place
+        if w.sheet.is_empty() { say(mut v, "hint", tr("Scrivi o incolla qui il testo da leggere…", "Write or paste here the text to read…"), 14.5, DIM) }
+    }
+    gap(mut v, "g2", 12.0)
+    v.row("tools", ui.Box { h: px(36.0), gap: 10.0 }) { mut v =>
+        let names: Vec<str> = []
+        for n in w.names { names.push(n.name.clone()) }
+        if names.is_empty() { names.push(tr("Nessuna voce", "No voices yet")) }
+        choice(mut v, L_VOICE, tr("Voce", "Voice"), names, w.sel[L_VOICE], w.open == L_VOICE, px(220.0), 220.0)
+        choice(mut v, L_GRADE, tr("Qualità", "Quality"), [tr("Veloce", "Fast"), tr("Normale", "Normal"), tr("Massima", "Best")], w.sel[L_GRADE], w.open == L_GRADE, px(116.0), 116.0)
+        choice(mut v, L_TAKES, tr("Quante versioni fare", "How many takes to make"), [tr("1 versione", "1 take"), tr("2 versioni", "2 takes"), tr("3 versioni", "3 takes"), tr("6 versioni", "6 takes")], w.sel[L_TAKES], w.open == L_TAKES, px(136.0), 136.0)
+        press(mut v, "add", tr("+ Nuova voce", "+ New voice"), .Bare, true, Msg.Page { at: VOICES })
+        v.space()
+        if w.busy { press(mut v, "stop", tr("Ferma", "Stop"), .Plain, true, Msg.Stop) }
+        press(mut v, "go", tr("Genera", "Generate"), .Main, true, Msg.Go)
+    }
+    gap(mut v, "g3", 12.0)
+    working(w, mut v, w.note, wide)
+    gap(mut v, "g4", 10.0)
+    v.row("over", ui.Box { h: px(36.0), align: .Center }) { mut v =>
+        title(mut v, "t", if w.rows.is_empty() { tr("AUDIO FATTI", "RECORDINGS") } else { tr("AUDIO FATTI · ${w.rows.len()}", "RECORDINGS · ${w.rows.len()}") })
+        v.space()
+        press(mut v, "folder", tr("Apri la cartella", "Open the folder"), .Bare, true, Msg.Folder)
+    }
+    ruled(mut v, "l2")
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        if w.rows.is_empty() { nothing(mut v, "waveform", tr("Qui compaiono gli audio che generi.", "The recordings you make appear here.")) }
+        for i in 0..std.num.min(w.rows.len(), w.more) {
+            let r = w.rows[i]
+            let on = w.playing == r.id
+            row(mut v, i) { mut v =>
+                sign(mut v, "play", if on { "stop.fill" } else { "play.fill" }, if on { tr("Ferma", "Stop") } else { tr("Ascolta", "Play") }, GREEN, true, Msg.Play { path: "", id: r.id.clone() })
+                v.col("t", ui.Box { gap: 5.0 }) { mut v =>
+                    say(mut v, "a", fit(tidy(r.text), 13.0, wide - 340.0), 13.0, STONE)
+                    say(mut v, "b", "${r.voice} · ${tenth(r.secs)} s · ${day_of(r.id)}", 11.5, GREY)
+                }
+                wave(mut v, "w", r.peaks, if on { std.num.max(w.heard, 0.001f32) } else { 0.0 }, 200.0, 30.0)
+                sign(mut v, "show", "folder", tr("Mostra il file nel Finder", "Show the file in the Finder"), GREY, true, Msg.Show { id: r.id.clone() })
+            }
+        }
+        if w.rows.len() > w.more { gap(mut v, "g", 8.0); press(mut v, "older", tr("Mostra i più vecchi", "Show older ones"), .Plain, true, Msg.Older) }
+        gap(mut v, "end", 20.0)
+    }
+}
+
+/// A line of the lists, with a thin rule under it.
+@inline
+fn row(mut v: ui.View<Msg>, i: u64, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { hover_bg: .Some(ink(RAISE)), pad: ui.Insets.xy(8.0, 0.0) })
+    v.col_ix(i, ui.Box { h: px(58.0) }) { mut v =>
+        v.row("r", ui.Box { h: px(57.0), gap: 14.0, align: .Center, style: st }) { mut v => body(mut v) }
+        ruled(mut v, "l")
+    }
+}
+
+/// What is going on, in words and as a row of squares.
+fn working(w: Win, mut v: ui.View<Msg>, note: str, wide: f32) needs { Metal } {
+    v.row("note", ui.Box { h: px(18.0), align: .Center }) { mut v =>
+        say(mut v, "w", fit(note, 12.5, if w.busy { wide - 220.0 } else { wide }), 12.5, GREY)
+        v.space()
+        if w.busy { progress(mut v, "bar", w.part, 198.0, tr("Avanzamento", "Progress")) }
+    }
+}
+
+fn tenth(t: f64) -> str needs { Metal } { let c = (t * 10.0 + 0.5).to_u64(); "${c / 10}${if italian() { "," } else { "." }}${c % 10}" }
+
+/// "2026-12-30 16.46..." as a short day and hour.
+fn day_of(id: str) -> str needs { Metal } {
+    if id.len() < 16 { return id.clone() }
+    let hour = "${id[11..13]}:${id[14..16]}"
+    if italian() { return "${id[8..10]}/${id[5..7]} $hour" }
+    let m = std.num.clamp(std.num.parse_u64(id[5..7]) ?? 1, 1, 12)
+    "${"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[m - 1]} ${id[8..10]}, $hour"
+}
+
+fn Win.quiet(mut w: Win) needs { Metal } {
+    if w.sound != 0 { let _ = Metal.m0(w.sound, sel(c"stop")); Metal.free(w.sound); w.sound = 0 }
+    w.playing = ""
+    w.heard = 0.0
+}
+
+/// Plays a sound, or stops it when it is the one being heard.
+fn Win.play(mut w: Win, path: str, id: str) -> bool needs { Metal } {
+    let again = w.playing == id
+    w.quiet()
+    if again { return true }
+    let s = Metal.m2(Metal.m0(cls(c"NSSound"), sel(c"alloc")), sel(c"initWithContentsOfFile:byReference:"), tx(path), 1)
+    if s == 0 { return false }
+    let _ = Metal.m0(s, sel(c"play"))
+    w.sound = s
+    w.playing = id.clone()
+    true
+}
+
+fn file_url(path: str) -> u64 needs { Metal } { Metal.m1(cls(c"NSURL"), sel(c"fileURLWithPath:"), tx(path)) }
+
+fn show_file(path: str) needs { Metal } { let _ = Metal.m1(Metal.m0(cls(c"NSWorkspace"), sel(c"sharedWorkspace")), sel(c"activateFileViewerSelectingURLs:"), Metal.m1(cls(c"NSArray"), sel(c"arrayWithObject:"), file_url(path))) }
+
+fn open_url(url: u64) needs { Metal } { let _ = Metal.m1(Metal.m0(cls(c"NSWorkspace"), sel(c"sharedWorkspace")), sel(c"openURL:"), url) }
+
+/// Lets the person choose a file; "" when they change their mind.
+fn choose_file(words: str) -> str needs { Metal } {
+    let p = Metal.m0(cls(c"NSOpenPanel"), sel(c"openPanel"))
+    let _ = Metal.m1(p, sel(c"setMessage:"), tx(words))
+    if Metal.m0(p, sel(c"runModal")) != 1 { return "" }
+    from_ns(Metal.m0(Metal.m0(p, sel(c"URL")), sel(c"path")))
+}
+
+/// The nine best ready voices of Kokoro.
+const READY: str = "af_heart af_bella af_nicole af_aoede af_kore af_sarah am_michael am_fenrir am_puck"
+
+fn voices_in(dir: str) -> Vec<Named> needs { std.sys.Fs } {
+    let out: Vec<Named> = []
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(dir) ?? [] { if f.name.ends_with(".wav") && !f.name.starts_with(".") { names.push(f.name[0..f.name.len() - 4].clone()) } }
+    names.sort()
+    for n in names { out.push(Named { own: "", wav: "$dir/$n.wav", text: std.text.from_utf8_lossy(std.sys.Fs.read("$dir/$n.txt") ?? []).trim().clone(), name: n.clone() }) }
+    out
+}
+
+/// The voices one can use with the models at hand: one's own, those of the app, those of Kokoro.
+fn voices(home: str, res: str, vox: bool, light: bool) -> Vec<Named> needs { Metal, std.sys.Fs } {
+    let out: Vec<Named> = []
+    if vox {
+        out = voices_in("$home/voci")
+        // the list holds a name only once: one's own voice wins over the app's
+        for v in voices_in("$res/voci") { let taken = false; for o in out { if o.name == v.name { taken = true } }; if !taken { out.push(v.clone()) } }
+    }
+    if light { for v in READY.split(" ") { out.push(Named { name: "${proper(v[3..v.len()])} (Kokoro${if italian() { ", inglese" } else { "" }})", wav: "", text: "", own: "$res/kokoro/voci/$v.safetensors" }) } }
+    out
+}
+
+/// Reads the voices again, keeping the chosen one if it is still there.
+fn Win.offer(mut w: Win, x: Shared) needs { Metal, std.sys.Fs } {
+    let was = if w.sel[L_VOICE] < w.names.len() { w.names[w.sel[L_VOICE]].name.clone() } else { "" }
+    w.names = voices(x.home, x.res, w.vox, w.light)
+    w.sel[L_VOICE] = 0
+    for i in 0..w.names.len() { if w.names[i].name == was { w.sel[L_VOICE] = i } }
+}
+
+/// Sends the text to be read, as many times as asked.
+fn Win.go(mut w: Win, x: Shared) needs { Metal, std.sys.Fs } {
+    if !w.vox && !w.light { w.page = MODELS; return }
+    let text = w.sheet.words()
+    let k = w.sel[L_VOICE]
+    if text.trim().is_empty() { w.tell(x, tr("Scrivi prima il testo da leggere.", "Write the text to read first.")); return }
+    if k >= w.names.len() { w.tell(x, tr("Aggiungi prima una voce.", "Add a voice first.")); return }
+    w.tell(x, w.keep_draft(x))
+    let n = w.names[k].clone()
+    let steps = GRADES[w.sel[L_GRADE]]
+    // asking again for the same thing gives new versions, not the same ones
+    let what = "${n.name}|$steps|$text"
+    if what != w.last { w.again = 0; w.last = what }
+    let count = TAKES[w.sel[L_TAKES]]
+    let turn = x.watch.turn.load(.Acquire)
+    x.board.with { mut b => b.waiting += count }
+    for _i in 0..count {
+        let seed = if w.again < 6 { SEEDS[w.again] } else { 100 + w.again }
+        w.again += 1
+        let _ = x.jobs.send(Job { text: text.clone(), own: n.own.clone(), voice: n.name.clone(), wav: std.sys.Fs.read(n.wav) ?? [], script: n.text.clone(), steps, cfg: 2.0, seed, turn, lines: true, how: "", to: "" })
+    }
+}
+
+fn Win.tell(w: Win, x: Shared, s: str) { let _ = w.page; x.board.with { mut b => b.note = s.clone() } }
+
+/// Keeps the text for the next time. Gives back what went wrong.
+fn Win.keep_draft(mut w: Win, x: Shared) -> str needs { Metal, std.sys.Fs } {
+    if w.sheet.text == 0 { return "" }
+    w.draft = w.sheet.words()
+    try { std.sys.Fs.write_atomic("${x.home}/bozza.txt", std.bytes.of_str(w.draft))?; "" } catch { std.sys.IoError { .. } => tr("Non riesco a salvare il testo: controlla lo spazio sul disco.", "Cannot save the text: check the disk space.") }
+}
+
+/// Does what the person asked.
+fn Win.act(mut w: Win, move m: Msg, x: Shared) needs { Metal, std.sys.Fs } {
+    if !(m is .Tick) && !(m is .Menu { .. }) { w.open = 0 }
+    match move m {
+        .Tick => w.look(x)
+        .Away => {}
+        .Close => {
+            // only the window goes: dictation goes on from the menu bar
+            w.closed = true
+            w.quiet()
+            let _ = w.keep_draft(x)
+        }
+        .Quit => { let _ = w.keep_draft(x); w.leave = true }
+        .Page { at } => { w.page = at; w.store.stale = true }
+        .Menu { id } => w.open = if w.open == id { 0 } else { id }
+        .Pick { id, at } => {
+            w.sel[id] = at
+            if id >= L_KEY && id <= L_TONGUE { w.page_.keep(w.sel, x) }
+        }
+        .Typed { id, change } => { let _ = if id == F_NAME { w.booth.name.apply_change(change) } else if id == F_TITLE { w.booth.title.apply_change(change) } else { w.booth.how.apply_change(change) } }
+        .Yes => { if !w.asked.is_empty() { let what = w.asked[0].what.clone(); w.asked = []; w.sure(what, x) } }
+        .No => w.asked = []
+        .Go => w.go(x)
+        .Stop => { let _ = x.watch.turn.fetch_add(1, .AcqRel) }
+        .Folder => open_url(file_url("${x.home}/audio"))
+        .Older => w.more += 100
+        .Play { path, id } => { if !w.play(if path.is_empty() { "${x.home}/audio/$id.wav" } else { path }, id) { w.tell(x, tr("Questo file non c'è più.", "This file is gone.")) } }
+        .Show { id } => show_file("${x.home}/audio/$id.wav")
+        .Use { name } => { for i in 0..w.names.len() { if w.names[i].name == name { w.sel[L_VOICE] = i } }; w.page = READING }
+        .Bin { name } => w.asked = [Doubt { what: "voce $name", title: tr("Eliminare la voce «$name»?", "Delete the voice “$name”?"), detail: tr("Finisce nel Cestino. Gli audio già fatti restano.", "It goes to the Trash. Recordings already made stay."), yes: tr("Elimina", "Delete") }]
+        .Wipe => w.asked = [Doubt { what: "svuota", title: tr("Svuotare l'elenco dei testi dettati?", "Empty the list of dictated texts?"), detail: tr("I testi non si possono recuperare.", "The texts cannot be recovered."), yes: tr("Svuota", "Empty") }]
+        .Talk => { if w.page_.able || !w.page_.ready { x.talk.with { mut q => q.ask = if q.live { "basta" } else { "inizia" } } } else { w.page = MODELS } }
+        .Clean => { w.page_.clean = !w.page_.clean; w.page_.keep(w.sel, x) }
+        .Sound => { let path = if x.probe.is_empty() { choose_file(tr("Scegli l'audio da trascrivere.", "Choose the sound to transcribe.")) } else { "${x.probe}/detta.wav" }; if !path.is_empty() { x.talk.with { mut q => q.ask = "file $path" } } }
+        .Grant => {
+            // the Mac shows its own requests; only the person at the Mac can say yes
+            if mic() == 0 { x.talk.with { mut q => q.ask = "inizia" } }
+            let _ = Metal.ask_press()
+        }
+        .Copy { text } => { copy_words(clip(x.probe), text); tell(x.talk, tr("Copiato.", "Copied.")) }
+        .Bring { id } => w.bring(id, x)
+        .About { id } => { for k in w.store.all { if k.id == id { open_url(Metal.m1(cls(c"NSURL"), sel(c"URLWithString:"), tx(k.page))) } } }
+        .Credits => open_url(file_url("${x.res}/LICENSES.txt"))
+        other => {
+            let wish = w.booth.act(move other, w.sel, w.busy, x)
+            if wish.halt { let _ = x.watch.turn.fetch_add(1, .AcqRel) }
+            if !wish.jobs.is_empty() {
+                // the files about to be written over must not be playing
+                w.quiet()
+                let n = wish.jobs.len()
+                x.board.with { mut b => { b.waiting += n; b.sorry = "" } }
+                for j in wish.jobs { let _ = x.jobs.send(j.clone()) }
+            }
+            if wish.again { w.quiet(); w.booth.look(x.home, x.res); w.offer(x) }
+        }
+    }
+    if w.dressed { w.lay() }
+}
+
+/// What was asked in a dialog, now that the person agreed.
+fn Win.sure(mut w: Win, what: str, x: Shared) needs { Metal, std.sys.Fs } {
+    if what == "svuota" { x.talk.with { mut q => q.ask = "svuota" } }
+    else if what.starts_with("voce ") {
+        let n = what[5..what.len()].clone()
+        w.quiet()
+        w.booth.said = if bin_voice(x.home, n, x.probe.is_empty()) { tr("Voce eliminata: $n", "Voice deleted: $n") } else { tr("Non riesco a eliminare questa voce.", "This voice cannot be deleted.") }
+        w.booth.look(x.home, x.res)
+        w.offer(x)
+    }
+    else { x.depot.with { mut d => d.ask.push(what.clone()) } }
+}
+
+/// The button of a model: brings it, pauses it, or asks to take it away.
+fn Win.bring(mut w: Win, id: str, x: Shared) needs { Metal, std.sys.Fs } {
+    let now = ""
+    let have = false
+    x.depot.with { mut d => { now = d.now.clone(); for i in 0..w.store.all.len() { if w.store.all[i].id == id { have = d.have[i] } } } }
+    if now == id { let _ = std.sys.Fs.write("${x.home}/scaricati/ferma", []) ?? () }
+    else if have { w.asked = [Doubt { what: "togli $id", title: tr("Rimuovere questo modello?", "Remove this model?"), detail: tr("Per usarlo di nuovo dovrai riscaricarlo.", "To use it again you will have to download it."), yes: tr("Rimuovi", "Remove") }] }
+    else { x.depot.with { mut d => { let wait: Vec<str> = []; let had = false; for q in d.ask { if q == id { had = true } else { wait.push(q.clone()) } }; if !had { wait.push(id.clone()) }; d.ask = wait } } }
+}
+
+/// Keeps the window as the other threads left things. Runs a few times a second.
+fn Win.look(mut w: Win, x: Shared) needs { Metal, std.sys.Fs } {
+    if !w.dressed { w.dress() }
+    if w.sound != 0 {
+        if Metal.m0(w.sound, sel(c"isPlaying")) & 255 == 0 { w.quiet() }
+        else { w.heard = std.num.clamp(Metal.seconds(w.sound, sel(c"currentTime")) / std.num.max(Metal.seconds(w.sound, sel(c"duration")), 0.1), 0.0, 1.0).to_f32() }
+    }
+    // a model came or went: other voices, and dictation looks again
+    let turn: u64 = 0
+    x.depot.with { mut d => { turn = d.turn; for i in 0..d.have.len() { if w.store.all[i].id == "voxcpm2" { w.vox = d.have[i] }; if w.store.all[i].id == "kokoro" { w.light = d.have[i] } } } }
+    if turn != w.seen {
+        if w.seen != 0 { x.talk.with { mut t => t.turn += 1 } }
+        w.offer(x)
+        w.booth.look(x.home, x.res)
+        // the first time there is nothing to use yet: start from the models
+        if w.seen == 0 { let any = false; x.depot.with { mut d => for h in d.have { if h { any = true } } }; if !any { w.page = MODELS } }
+        w.seen = turn
+    }
+    let come: Vec<Trial> = []
+    let sorry = ""
+    x.board.with { mut b =>
+        if b.fresh { w.rows = b.rows.clone(); b.fresh = false }
+        w.busy = !b.now.is_empty() || b.waiting > 0
+        w.note = if w.busy { if b.waiting > 1 { tr("Leggo… ancora ${b.waiting} versioni", "Reading… ${b.waiting} takes to go") } else if b.waiting == 1 { tr("Leggo…", "Reading…") } else { tr("Leggo per uno script…", "Reading for a script…") } }
+            else if !b.note.is_empty() { b.note.clone() } else if !w.vox && !w.light { tr("Per leggere serve un modello: premi Genera per sceglierlo.", "Reading needs a model: press Generate to choose one.") } else if b.ready { tr("Pronto. Comando + Invio per generare.", "Ready. Command + Return to generate.") } else { tr("Preparo il motore…", "Getting ready…") }
+        w.ready = b.ready && !w.busy
+        come.append_cloned(b.come)
+        b.come = []
+        sorry = b.sorry.clone()
+        b.sorry = ""
+    }
+    w.part = std.num.min(x.watch.made.load(.Acquire).to_f32() / std.num.max(x.watch.hoped.load(.Acquire), 1).to_f32(), 0.97f32)
+    w.booth.refresh(x, come, sorry)
+    w.page_.refresh(x.talk, w.beat)
+    if w.beat % 4 == 0 || w.page == MODELS { w.store.refresh(x.home, x.depot) }
+    if w.beat % 8 == 0 { w.sign.place() }
+    w.beat += 1
+    if !w.dressed { return }
+    let app = Metal.m0(cls(c"NSApplication"), sel(c"sharedApplication"))
+    let orders: Vec<u64> = []
+    for i in 0..Metal.m0(w.clicks, sel(c"count")) { orders.push(Metal.m1(w.clicks, sel(c"objectAtIndex:"), i)) }
+    if !orders.is_empty() { let _ = Metal.m0(w.clicks, sel(c"removeAllObjects")) }
+    for o in orders {
+        if o == w.back { w.reopen(app) }
+        for i in 0..w.orders.len() { if w.orders[i] == o { if i == 0 { w.go(x) } else { w.page = i - 1 } } }
+    }
+    // opened again from the Finder while its window was closed
+    let front = Metal.m0(app, sel(c"isActive")) & 255 != 0
+    if w.closed && front && !w.front { w.reopen(app) }
+    if w.closed && Metal.m0(app, sel(c"activationPolicy")) == 0 { let _ = Metal.m1(app, sel(c"setActivationPolicy:"), 1); let _ = Metal.m0(app, sel(c"deactivate")); front = false }
+    w.front = front
+}
+
+/// Brings the window back.
+fn Win.reopen(mut w: Win, app: u64) needs { Metal } {
+    w.closed = false
+    let _ = Metal.m1(app, sel(c"setActivationPolicy:"), 0)
+    let _ = Metal.m1(w.win, sel(c"makeKeyAndOrderFront:"), 0)
+    let _ = Metal.m1(app, sel(c"activateIgnoringOtherApps:"), 1)
+}
+
+/// Where the app keeps what it came with.
+fn own_things() -> str needs { Metal } { let e = from_c(Metal.getenv(c"VOICEHUB_RISORSE")); if e.is_empty() { from_ns(Metal.m0(Metal.m0(cls(c"NSBundle"), sel(c"mainBundle")), sel(c"resourcePath"))) } else { e } }
+
+/// The window's own thread: draws, listens to the person, and to what the other threads have to say.
+fn front_desk(x: Shared, sign: Sign, set: Talk) needs { Metal, std.sys.Fs, ui.WindowHost } {
+    let w = Win.new(x.home, sign, set)
+    let r = ui.app.Runner.open<u64, Msg>()
+    r.set_quit_policy(.Explicit)
+    let test_ = Drill.new(x)
+    // tests may ask for another size
+    let wide = std.num.parse_u64(from_c(Metal.getenv(c"VOICEHUB_LARGA"))) ?? 0
+    let size = if wide > 0 { ui.Size { w: wide.to_f32(), h: 620.0 } } else { ui.Size { w: WIDE, h: HIGH } }
+    while !w.leave {
+        let pool = Metal.pool()
+        let _ = r.next(mut w, |w, mut sh| {
+            sh.window_with(1, "VoiceHub", ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(ui.Size { w: 860.0, h: 620.0 }), visible: !w.closed } })
+            sh.on_close(Msg.Close)
+            sh.on_quit(Msg.Quit)
+            sh.every("tick", std.time.millis(if w.page_.live || w.busy || w.sound != 0 || w.booth.mic != 0 { 50 } else { 200 }), Msg.Tick)
+        }, |_id, w, mut v| draw(w, mut v), |mut w, move m, mut _c| w.act(move m, x))
+        // the scribe wakes this thread when someone starts to talk: the bars must not wait for the clock
+        let live = false
+        x.talk.with { mut t => live = t.live }
+        if live != w.page_.live { let _ = r.send(mut w, 1, Msg.Tick, |mut w, move m, mut _c| w.act(move m, x)) }
+        if test_.on {
+            let next = test_.step(w, x)
+            if !next.photo.is_empty() { let path = next.photo.clone(); let _ = r.with_window(1) { mut win => { let _ = win.screenshot(path) } }; w.beside(path) }
+            for m in next.asks { let _ = r.send(mut w, 1, m.clone(), |mut w, move m, mut _c| w.act(move m, x)) }
+        }
+        Metal.drain(pool)
+    }
+}
+
+/// The whole app: window on this thread; worker, scripts' door, dictation and downloads on four others.
+fn studio() needs { Metal, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.tasks.Tasks, ui.WindowHost } {
+    let user = std.sys.Env.var("HOME") ?? "/tmp"
+    let home = std.sys.Env.var("VOICEHUB") ?? "$user/Library/Application Support/VoiceHub"
+    let res = own_things()
+    try { std.sys.Fs.make_dir_all("$home/audio")? } catch { std.sys.IoError { .. } => stop("cannot write in $home") }
+    let probe = std.sys.Env.var("VOICEHUB_PROVA") ?? ""
+    let set = first_talk(home)
+    let sign = Sign.open()
+    let x = Shared {
+        home: home.clone(), res: res.clone(), probe: probe.clone(), depot: std.sync.Mutex.new(Depot.new(home)), jobs: std.sync.Channel.new(0)
+        board: std.sync.Mutex.new(Board { rows: old_rows(home), fresh: true, ready: false, waiting: 0, now: "", note: "", come: [], sorry: "" }), watch: Watch.new(), talk: std.sync.Mutex.new(set.clone())
+    }
+    let replies: std.sync.Channel<Reply> = std.sync.Channel.new(0)
+    scope {
+        let worker = fork { labour(home, res, x.jobs, replies, x.board, x.watch) }
+        let door = fork { listen(x.jobs, replies, x.board, res) }
+        let pen = fork { scribe(home, res, x.talk, sign, probe) }
+        let van = fork { porter(home, x.depot) }
+        // with its window closed the Mac would slow the app down, and the key would answer late
+        let _ = Metal.keep(Metal.m2(Metal.m0(cls(c"NSProcessInfo"), sel(c"processInfo")), sel(c"beginActivityWithOptions:reason:"), 0xEFFFFF, tx("dictation")))
+        front_desk(x, sign, set)
+        // leaving ends the app at once; recordings are written whole or not at all
+        Metal.quit(0)
+        std.tasks.Task.cancel(move van)
+        std.tasks.Task.cancel(move pen)
+        std.tasks.Task.cancel(move door)
+        std.tasks.Task.cancel(move worker)
+    }
+    std.sync.Channel.release(move replies)
+    let Shared { depot, jobs, board, talk, .. } = move x
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move board)
+    let _ = std.sync.Mutex.into_inner(move talk)
+    let _ = std.sync.Mutex.into_inner(move depot)
+}

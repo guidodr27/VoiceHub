@@ -1,0 +1,287 @@
+namespace voce
+
+/// The graphics card, driven from Blood by plain Metal messages. Handles are addresses.
+@repr(C) @derive(Copy)
+struct Size3 { w: u64, h: u64, d: u64 }
+
+/// A place on the screen, from the bottom left.
+@repr(C) @derive(Copy)
+struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+@repr(C) @derive(Copy)
+struct Pair { x: f64, y: f64 }
+
+shareable extern service Metal {
+    fn device() -> u64 = "MTLCreateSystemDefaultDevice"
+    fn class_of(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(p: u64) = "objc_autoreleasePoolPop"
+    fn keep(o: u64) -> u64 = "objc_retain"
+    fn free(o: u64) = "objc_release"
+    fn m0(o: u64, s: u64) -> u64 = "objc_msgSend"
+    fn m1(o: u64, s: u64, a: u64) -> u64 = "objc_msgSend"
+    fn m2(o: u64, s: u64, a: u64, b: u64) -> u64 = "objc_msgSend"
+    fn m3(o: u64, s: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend"
+    fn m4(o: u64, s: u64, a: u64, b: u64, c: u64, d: u64) -> u64 = "objc_msgSend"
+    fn text(o: u64, s: u64, a: std.ffi.CStr) -> u64 = "objc_msgSend"
+    fn chars(o: u64, s: u64) -> std.ffi.CStr = "objc_msgSend"
+    fn seconds(o: u64, s: u64) -> f64 = "objc_msgSend"
+    fn grid(o: u64, s: u64, move a: Size3, move b: Size3) = "objc_msgSend"
+    fn params(o: u64, s: u64, @ptr x: [i32], n: u64, at: u64) = "objc_msgSend"
+    fn fail_text(o: u64, s: u64, src: u64, opt: u64, mut err: u64) -> u64 = "objc_msgSend"
+    fn fail_pipe(o: u64, s: u64, d: u64, mut err: u64) -> u64 = "objc_msgSend"
+    fn framed(o: u64, s: u64, move r: Rect) -> u64 = "objc_msgSend"
+    fn window(o: u64, s: u64, move r: Rect, style: u64, backing: u64, later: u64) -> u64 = "objc_msgSend"
+    fn frame(o: u64, s: u64) -> Rect = "objc_msgSend"
+    fn pair(o: u64, s: u64, move p: Pair) -> u64 = "objc_msgSend"
+    fn real(o: u64, s: u64, x: f64) -> u64 = "objc_msgSend"
+    fn later(o: u64, s: u64, what: u64, a: u64, wait: f64, modes: u64) = "objc_msgSend"
+    fn draw_into(o: u64, s: u64, move r: Rect, a: u64) -> u64 = "objc_msgSend"
+    fn quit(code: i32) = "_exit"
+    fn say(fd: i32, @ptr x: [u8], n: u64) -> i64 = "write"
+    fn take(fd: i32, @ptr mut x: [u8], n: u64) -> i64 = "read"
+    fn open(path: std.ffi.CStr, how: i32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn seek(fd: i32, at: i64, from: i32) -> i64 = "lseek"
+    fn map(at: u64, n: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn put_floats(dst: u64, @ptr x: [f32], n: u64) -> u64 = "memcpy"
+    fn get_floats(@ptr mut x: [f32], src: u64, n: u64) -> u64 = "memcpy"
+    fn get_bytes(@ptr mut x: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn times(order: i32, turned: i32, m: i32, n: i32, a: f32, @ptr w: [f32], step: i32, @ptr x: [f32], ix: i32, b: f32, @ptr mut y: [f32], iy: i32) = "cblas_sgemv"
+    fn wide(o: u64, s: u64, w: f64, at: u64) -> u64 = "objc_msgSend"
+    fn two(o: u64, s: u64, a: f64, b: f64) -> u64 = "objc_msgSend"
+    fn key_state(from: i32, key: u16) -> u64 = "CGEventSourceKeyState"
+    fn key_event(from: u64, key: u16, on: i32) -> u64 = "CGEventCreateKeyboardEvent"
+    fn key_flags(e: u64, flags: u64) = "CGEventSetFlags"
+    fn key_post(at: i32, e: u64) = "CGEventPost"
+    fn may_press() -> u64 = "CGPreflightPostEventAccess"
+    fn ask_press() -> u64 = "CGRequestPostEventAccess"
+    fn let_go(o: u64) = "CFRelease"
+    fn nap(us: u32) -> i32 = "usleep"
+    fn many(order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, a: f32, @ptr x: [f32], lx: i32, @ptr y: [f32], ly: i32, b: f32, @ptr mut z: [f32], lz: i32) = "cblas_sgemm"
+    fn move_bytes(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn tag_at(o: u64, s: u64, at: u64, scheme: u64, @ptr mut r: [u64], sentence: u64) -> u64 = "objc_msgSend"
+    fn round_box(o: u64, s: u64, move r: Rect, a: f64, b: f64) -> u64 = "objc_msgSend"
+    fn size_pair(o: u64, s: u64) -> Pair = "objc_msgSend"
+    fn loud(o: u64, s: u64, channel: u64) -> f32 = "objc_msgSend"
+    fn event(o: u64, s: u64, kind: u64, move at: Pair, flags: u64, time: f64, win: i64, context: u64, sub: u64, a: i64, b: i64) -> u64 = "objc_msgSend"
+    fn finger(o: u64, s: u64, kind: u64, move at: Pair, flags: u64, time: f64, win: i64, context: u64, number: i64, clicks: i64, force: f32) -> u64 = "objc_msgSend"
+    fn stroke(o: u64, s: u64, kind: u64, move at: Pair, flags: u64, time: f64, win: i64, context: u64, text: u64, plain: u64, again: u8, code: u16) -> u64 = "objc_msgSend"
+    fn atoi(text: u64) -> i32 = "atoi"
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn four(o: u64, s: u64, a: f64, b: f64, c: f64, d: f64) -> u64 = "objc_msgSend"
+    fn get_words(@ptr mut x: [i32], src: u64, n: u64) -> u64 = "memcpy"
+}
+
+/// A place inside a buffer of the card, in bytes.
+@derive(Copy)
+pub struct At { b: u64, o: u64 = 0 }
+
+fn At.plus(a: At, floats: u64) -> At { At { b: a.b, o: a.o + floats * 4 } }
+
+@derive(Copy)
+struct Sels { pipe: u64, buf: u64, bytes: u64, go: u64, end: u64, fence: u64, commands: u64, compute: u64, commit: u64, wait: u64, status: u64 }
+
+@derive(Copy)
+struct Pipes {
+    mul: u64, mulf: u64, vec: u64, norm: u64, add: u64, gated: u64, silu: u64, rope: u64, attend: u64, snake: u64, depth: u64, scale: u64
+    fsq: u64, copy: u64, guide: u64, tanh: u64, seat: u64, five: u64
+    mul8: u64, mul8t: u64, sums: u64, thin: u64, silu8: u64, level_out: u64, level: u64, add_half: u64, relu: u64, halve: u64, depth9: u64, shrink: u64, turn16: u64, look: u64
+    p4one: u64, p5one: u64, p6one: u64, p8one: u64, p32one: u64, p32many: u64, rms: u64, gate8: u64, taps4: u64, unit: u64, recall: u64, close16: u64, spin: u64, seek: u64, pick: u64, t4: u64, t5: u64, t6: u64, t8: u64, t6top: u64, s4: u64, s5: u64, s6: u64, s8: u64, s6top: u64, crest: u64
+    p50one: u64, p50many: u64, unpack50: u64, relay: u64, mulh: u64, gelu: u64, gaze: u64, glance: u64, widen_half: u64
+    lighten: u64, vec8: u64, mul_light: u64
+    brew: u64, brew_up: u64, tally: u64, settle: u64, dress: u64, twice: u64, rejoin: u64, beside: u64, limp: u64, hum: u64, tones: u64, bloom: u64, third: u64
+}
+
+@derive(Copy)
+struct Gpu { dev: u64, queue: u64, lib: u64, s: Sels, p: Pipes }
+
+fn stop(text: str) needs { Metal } {
+    let _ = Metal.say(2, text, text.len())
+    let _ = Metal.say(2, "\n", 1)
+    Metal.quit(1)
+}
+
+fn sel(c: std.ffi.CStr) -> u64 needs { Metal } { Metal.sel(c) }
+
+fn ns(text: str) -> u64 needs { Metal } fails { std.Malformed } {
+    provide { std.mem.Arena } { Metal.text(Metal.class_of(c"NSString"), sel(c"stringWithUTF8String:"), std.ffi.CStr.from_str(text)?) }
+}
+
+fn complain(err: u64) -> str needs { Metal } { if err == 0 { "no reason given" } else { Metal.chars(Metal.m0(err, sel(c"localizedDescription")), sel(c"UTF8String")).to_str() ?? "unreadable" } }
+
+/// The formulas, compiled for this card. `own`: the big products use the card's own multipliers. 0 where the system cannot.
+fn library(dev: u64, own: bool, mut why: str) -> u64 needs { Metal } fails { std.Malformed } {
+    let err: u64 = 0
+    let lib = Metal.fail_text(dev, sel(c"newLibraryWithSource:options:error:"), ns("#define TENSOR ${if own { "1" } else { "0" }}\n$SHADERS")?, 0, mut err)
+    if lib == 0 { why = complain(err) }
+    lib
+}
+
+/// The two forms, and the names of the products where the card's own multipliers win (each between spaces).
+struct Forms { dev: u64, plain: u64, own: u64, fast: str }
+
+fn kernel(f: Forms, name: str) -> u64 needs { Metal } fails { std.Malformed } {
+    if f.own != 0 && f.fast.contains(" $name ") { let why = ""; let k = ready(f.dev, f.own, name, mut why)?; if k != 0 { return k } }
+    pipe(f.dev, f.plain, name)?
+}
+
+/// One formula made ready for this card, 0 when the card refuses it.
+fn ready(dev: u64, lib: u64, name: str, mut why: str) -> u64 needs { Metal } fails { std.Malformed } {
+    let f = Metal.m1(lib, sel(c"newFunctionWithName:"), ns(name)?)
+    if f == 0 { why = "no shader called $name"; return 0 }
+    let err: u64 = 0
+    let p = Metal.fail_pipe(dev, sel(c"newComputePipelineStateWithFunction:error:"), f, mut err)
+    if p == 0 { why = complain(err) }
+    p
+}
+
+fn pipe(dev: u64, lib: u64, name: str) -> u64 needs { Metal } fails { std.Malformed } {
+    let why = ""
+    let p = ready(dev, lib, name, mut why)?
+    if p == 0 { stop(why) }
+    p
+}
+
+fn Pipes.of(f: Forms) -> Pipes needs { Metal } fails { std.Malformed } {
+    Pipes {
+        mul: kernel(f, "mul")?, mulf: kernel(f, "mulf")?, vec: kernel(f, "vec")?, norm: kernel(f, "norm")?, add: kernel(f, "add")?
+        gated: kernel(f, "gated")?, silu: kernel(f, "silu")?, rope: kernel(f, "rope")?, attend: kernel(f, "attend")?, snake: kernel(f, "snake")?
+        depth: kernel(f, "depth")?, scale: kernel(f, "scale")?, fsq: kernel(f, "fsq")?, copy: kernel(f, "copy")?, seat: kernel(f, "seat")?, five: kernel(f, "five")?, guide: kernel(f, "guide")?, tanh: kernel(f, "tanh_")?
+        mul8: kernel(f, "mul8")?, mul8t: kernel(f, "mul8t")?, sums: kernel(f, "sums")?, thin: kernel(f, "thin")?, silu8: kernel(f, "silu8")?, level_out: kernel(f, "level_out")?, level: kernel(f, "level")?, add_half: kernel(f, "add_half")?, relu: kernel(f, "relu")?
+        halve: kernel(f, "halve")?, depth9: kernel(f, "depth9")?, shrink: kernel(f, "shrink")?, turn16: kernel(f, "turn16")?, look: kernel(f, "look")?
+        p4one: kernel(f, "p4one")?, p5one: kernel(f, "p5one")?, p6one: kernel(f, "p6one")?, p8one: kernel(f, "p8one")?, p32one: kernel(f, "p32one")?, p32many: kernel(f, "p32many")?, rms: kernel(f, "rms")?, gate8: kernel(f, "gate8")?, taps4: kernel(f, "taps4")?, unit: kernel(f, "unit")?, recall: kernel(f, "recall")?, close16: kernel(f, "close16")?, spin: kernel(f, "spin")?, seek: kernel(f, "seek")?, pick: kernel(f, "pick")?, t4: kernel(f, "t4")?, t5: kernel(f, "t5")?, t6: kernel(f, "t6")?, t8: kernel(f, "t8")?, t6top: kernel(f, "t6top")?, s4: kernel(f, "s4")?, s5: kernel(f, "s5")?, s6: kernel(f, "s6")?, s8: kernel(f, "s8")?, s6top: kernel(f, "s6top")?, crest: kernel(f, "crest")?
+        p50one: kernel(f, "p50one")?, p50many: kernel(f, "p50many")?, unpack50: kernel(f, "unpack50")?, relay: kernel(f, "relay")?, mulh: kernel(f, "mulh")?, gelu: kernel(f, "gelu")?, gaze: kernel(f, "gaze")?, glance: kernel(f, "glance")?, widen_half: kernel(f, "widen_half")?
+        lighten: kernel(f, "lighten")?, vec8: kernel(f, "vec8")?, mul_light: kernel(f, "mul_light")?
+        brew: kernel(f, "brew")?, brew_up: kernel(f, "brew_up")?, tally: kernel(f, "tally")?, settle: kernel(f, "settle")?, dress: kernel(f, "dress")?, twice: kernel(f, "twice")?, rejoin: kernel(f, "rejoin")?, beside: kernel(f, "beside")?, limp: kernel(f, "limp")?, hum: kernel(f, "hum")?, tones: kernel(f, "tones")?, bloom: kernel(f, "bloom")?, third: kernel(f, "third")?
+    }
+}
+
+/// Whoever changes a big product raises this, so that every Mac tries again.
+const TRIAL: u64 = 1
+/// The products that come in two forms; a letter with several widths is tried once.
+const PAIRS: str = " mul mulf mul8 mul8t mulh gaze s4 s5 s6 s8 s6top t4 t5 t6 t8 t6top "
+
+fn Gpu.open() -> Gpu needs { Metal } fails { std.Malformed } {
+    let dev = Metal.device()
+    if dev == 0 { stop("no graphics card") }
+    let s = Sels {
+        pipe: sel(c"setComputePipelineState:"), buf: sel(c"setBuffer:offset:atIndex:"), bytes: sel(c"setBytes:length:atIndex:"), go: sel(c"dispatchThreadgroups:threadsPerThreadgroup:")
+        end: sel(c"endEncoding"), fence: sel(c"memoryBarrierWithScope:"), commands: sel(c"commandBufferWithUnretainedReferences"), compute: sel(c"computeCommandEncoderWithDispatchType:")
+        commit: sel(c"commit"), wait: sel(c"waitUntilCompleted"), status: sel(c"status")
+    }
+    let why = ""
+    let f = Forms { dev, plain: library(dev, false, mut why)?, own: 0, fast: "" }
+    if f.plain == 0 { stop(why) }
+    let queue = Metal.m0(dev, sel(c"newCommandQueue"))
+    // a Mac is tried once for every version of the system, that brings its own form of the products
+    let store = Metal.m0(cls(c"NSUserDefaults"), sel(c"standardUserDefaults"))
+    let mark = "$TRIAL|${from_ns(Metal.m0(dev, sel(c"name")))}|${from_ns(Metal.m0(Metal.m0(cls(c"NSProcessInfo"), sel(c"processInfo")), sel(c"operatingSystemVersionString")))}|"
+    let known = from_ns(Metal.m1(store, sel(c"stringForKey:"), tx("scheda")))
+    let asked = from_c(Metal.getenv(c"VOICEHUB_SCHEDA"))
+    if asked == "semplice" { }
+    else if asked == "propria" { f.fast = PAIRS.clone() }
+    else if known.starts_with(mark) && asked != "prova" { f.fast = known[mark.len()..known.len()].clone() }
+    else {
+        f.own = library(dev, true, mut why)?
+        if f.own != 0 { f.fast = Gpu { dev, queue, lib: f.plain, s, p: Pipes.of(f)? }.trial(f)? }
+        let _ = Metal.m2(store, sel(c"setObject:forKey:"), tx("$mark${f.fast}"), tx("scheda"))
+    }
+    if f.own == 0 && f.fast.len() > 1 {
+        f.own = library(dev, true, mut why)?
+        if f.own == 0 { f.fast = "" }
+    }
+    Gpu { dev, queue, lib: f.plain, s, p: Pipes.of(f)? }
+}
+
+/// Runs each product in both forms on this very card, and names those where its own multipliers win.
+fn Gpu.trial(g: Gpu, f: Forms) -> str needs { Metal } fails { std.Malformed } {
+    let x = g.buffer(2100000)
+    let w = g.buffer(2100000)
+    let y = g.buffer(1100000)
+    let out = " "
+    let scale = 1.0f32.to_bits().to_i32()
+    for name in ["mul", "mulf", "mul8", "mul8t", "mulh", "gaze", "s6", "t6"] {
+        let best = [1.0e9f64, 1.0e9f64]
+        let bad = ""
+        if ready(g.dev, f.own, name, mut bad)? == 0 { continue }
+        for turn in 0..8u64 {
+            let pool = Metal.pool()
+            let own = turn % 2 == 1
+            let c = g.work()
+            let k = pipe(g.dev, if own { f.own } else { f.plain }, name)?
+            // sizes like those of the real models; the first turns only wake the card up
+            for _again in 0..2u64 {
+                if name == "mul" { for _more in 0..4u64 { c.run(k, [x, w, y, w], [22, 1024, 4096, 1024, 0], 64, 1, 128); c.fence() } }
+                else if name == "mulf" { c.run(k, [x, w, y, w], [1000, 1792, 256, 256, 2], 4, 32, 128) }
+                else if name == "mul8" || name == "mul8t" { c.run(k, [x, w, y, w, w], [128, 1024, 4096, 1, scale, 0], 128, 4, 32) }
+                else if name == "mulh" { c.run(k, [x, w, y, w], [256, 1280, 2560, 1280], 80, 8, 32) }
+                else if name == "gaze" { c.room(8192, 4096, 8192); c.run(k, [x, x, w, y], [500, 1280, 0, 0, 0, 0, 0, 0], 20, 16, 32) }
+                else { c.near(); let few = name == "s6"; c.run(k, [x, w, y], [if few { 32 } else { 192 }, 2048, 2048, 210], 64, if few { 1 } else { 2 }, 32) }
+                c.fence()
+            }
+            c.send()
+            c.wait()
+            if turn > 1 { best[turn % 2] = std.num.min(best[turn % 2], c.spent()) }
+            Metal.drain(pool)
+        }
+        if Metal.getenv(c"VOCE_PROVA") != 0 { line("$name semplice ${(best[0] * 1.0e6).to_u64()} us, propria ${(best[1] * 1.0e6).to_u64()} us") }
+        if best[1] < best[0] { out = "$out${if name == "s6" { "s4 s5 s6 s8 s6top" } else if name == "t6" { "t4 t5 t6 t8 t6top" } else { name }} " }
+    }
+    for b in [x, w, y] { Metal.free(b.b) }
+    out
+}
+
+/// Memory seen by both processor and card, starting at zero. After its end there is room for seven rows more, that the big products may read and throw away.
+fn Gpu.buffer(g: Gpu, floats: u64) -> At needs { Metal } {
+    let b = Metal.m2(g.dev, sel(c"newBufferWithLength:options:"), std.num.max(floats * 4, 16) + 196608, 0)
+    if b == 0 { stop("the card is out of memory") }
+    At { b }
+}
+
+fn Gpu.addr(_g: Gpu, a: At) -> u64 needs { Metal } { Metal.m0(a.b, sel(c"contents")) + a.o }
+
+fn Gpu.put(g: Gpu, a: At, x: [f32]) needs { Metal } { let _ = Metal.put_floats(g.addr(a), x, x.len() * 4) }
+
+fn Gpu.get(g: Gpu, a: At, n: u64) -> Vec<f32> needs { Metal } {
+    let v = Vec.filled<f32>(n, 0.0)
+    let _ = Metal.get_floats(mut v, g.addr(a), n * 4)
+    v
+}
+
+/// A batch of work being written down for the card.
+@derive(Copy)
+struct Work { g: Gpu, cb: u64, e: u64 }
+
+fn Gpu.work(g: Gpu) -> Work needs { Metal } {
+    let cb = Metal.m0(g.queue, g.s.commands)
+    Work { g, cb, e: Metal.m1(cb, g.s.compute, 1) }
+}
+
+/// Hands the batch to the card without waiting.
+fn Work.send(w: Work) needs { Metal } {
+    let _ = Metal.m0(w.e, w.g.s.end)
+    let _ = Metal.m0(w.cb, w.g.s.commit)
+}
+
+fn Work.wait(w: Work) needs { Metal } {
+    let _ = Metal.m0(w.cb, w.g.s.wait)
+    if Metal.m0(w.cb, w.g.s.status) != 4 { stop(complain(Metal.m0(w.cb, sel(c"error")))) }
+    // the system cuts off work that keeps the card too long: this shows which is the longest
+    if Metal.getenv(c"VOCE_DURATE") != 0 { line("blocco ${(w.spent() * 1.0e6).to_u64()} us") }
+}
+
+/// Seconds spent by the card on the batch.
+fn Work.spent(w: Work) -> f64 needs { Metal } { Metal.seconds(w.cb, sel(c"GPUEndTime")) - Metal.seconds(w.cb, sel(c"GPUStartTime")) }
+
+/// What follows reads what came before.
+fn Work.fence(w: Work) needs { Metal } { let _ = Metal.m1(w.e, w.g.s.fence, 1) }
+
+fn Work.run(w: Work, pipe: u64, bufs: [At], params: [i32], gw: u64, gh: u64, threads: u64) needs { Metal } {
+    let s = w.g.s
+    let _ = Metal.m1(w.e, s.pipe, pipe)
+    for i in 0..bufs.len() { let _ = Metal.m3(w.e, s.buf, bufs[i].b, bufs[i].o, i) }
+    Metal.params(w.e, s.bytes, params, params.len() * 4, bufs.len())
+    Metal.grid(w.e, s.go, Size3 { w: gw, h: gh, d: 1 }, Size3 { w: threads, h: 1, d: 1 })
+}

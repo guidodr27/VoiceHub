@@ -1,0 +1,700 @@
+namespace voce
+
+/// The formulas run by the card. Weights stay in the file's own 16-bit form; every sum is done in 32 bits.
+const SHADERS: str = r#"
+#include <metal_stdlib>
+#if TENSOR
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
+using namespace metal;
+// how many lanes each kernel is promised, whatever the card: older ones have less room for each
+#define ROOM(N) [[max_total_threads_per_threadgroup(N)]]
+// The big products come in two forms with the same name and the same seats: TENSOR for cards with their own
+// multipliers (M5), the other for every card since M1, made of 8 x 8 squares shared by 32 lanes. Gpu.open keeps the faster of the two.
+#if !TENSOR
+typedef simdgroup_matrix<float, 8, 8> Square;
+#define UNROLL _Pragma("clang loop unroll(full)")
+// R x C squares of x * w, both read where they lie: x[8R, k] with rows xs apart, w[8C, k]; k is a multiple of 8. The answer goes to o, rows os apart
+template <int R, int C, typename X, typename W, typename O> inline void direct(device const X* x, int xs, device const W* w, int k, int ws, O o, int os) {
+    Square a[R][C]; for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) a[r][c] = Square(0);
+    for (int j = 0; j < k; j += 8) {
+        simdgroup_matrix<X, 8, 8> u[R]; simdgroup_matrix<W, 8, 8> v[C];
+        UNROLL for (int r = 0; r < R; r++) simdgroup_load(u[r], x + r * 8 * xs + j, xs);
+        UNROLL for (int c = 0; c < C; c++) simdgroup_load(v[c], w + c * 8 * ws + j, ws, ulong2(0), true);
+        UNROLL for (int r = 0; r < R; r++) UNROLL for (int c = 0; c < C; c++) simdgroup_multiply_accumulate(a[r][c], u[r], v[c], a[r][c]);
+    }
+    for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) simdgroup_store(a[r][c], o + r * 8 * os + c * 8, os);
+}
+// as many squares of rows as it takes: the last may read past the end of x, where every buffer has room (Gpu.buffer), and nobody keeps those rows
+template <int C, typename X, typename W, typename O> inline void squares(int r, device const X* x, int xs, device const W* w, int k, O o, int os) {
+    if (r >= 4) direct<4, C>(x, xs, w, k, k, o, os); else if (r == 3) direct<3, C>(x, xs, w, k, k, o, os); else if (r == 2) direct<2, C>(x, xs, w, k, k, o, os); else if (r == 1) direct<1, C>(x, xs, w, k, k, o, os);
+}
+inline float one(device const bfloat* w) { return as_type<float>(uint(*(device const ushort*)w) << 16); }
+inline float one(device const float* w) { return *w; }
+inline float one(device const half* w) { return float(*w); }
+inline float one(device const uchar* w) { return float(*w); }
+inline float4 wide(device const bfloat* w) { return as_type<float4>(uint4(ushort4(*(device const packed_ushort4*)w)) << 16); }
+inline float4 wide(device const float* w) { return float4(*(device const packed_float4*)w); }
+inline float4 wide(device const half* w) { return float4(*(device const packed_half4*)w); }
+template <typename W> inline float4 wide4(device const W* w, int j) { return wide(w + j); }
+template <> inline float4 wide4(device const uchar* w, int j) { return float4(*(device const packed_uchar4*)(w + j)); }
+// what squares leave over, for any size: rows r0..r1 by columns q0..q1, seven rows at a time; numbers of w lie `gap` apart
+template <typename X, typename W> inline void leftover(device const X* x, int xs, device const W* w, int ws, int gap, int k, int r0, int r1, int q0, int q1, threadgroup float* o, int os, uint lane) {
+    int whole = gap == 1 ? k / 4 * 4 : 0;
+    for (int r = r0; r < r1; r += 7) for (int q = q0; q < q1; q++) {
+        float t[7] = {0, 0, 0, 0, 0, 0, 0}; int R = min(r1 - r, 7); device const W* ww = w + q * ws;
+        if (gap == 1) for (int j = int(lane) * 4; j < whole; j += 128) { float4 v = wide4(ww, j); for (int i = 0; i < R; i++) t[i] += dot(v, wide(x + (r + i) * xs + j)); }
+        for (int j = whole + int(lane); j < k; j += 32) { float v = one(ww + j * gap); for (int i = 0; i < R; i++) t[i] += v * one(x + (r + i) * xs + j); }
+        for (int i = 0; i < R; i++) { float z = simd_sum(t[i]); if (lane == 0) o[(r + i) * os + q] = z; }
+    }
+}
+#endif
+#define TG uint2 tg [[threadgroup_position_in_grid]]
+#define LANE uint lane [[thread_index_in_threadgroup]]
+
+// y[m,n] = x[m,k] * w[n,k]^T, tile by tile
+struct Mul { int m, k, n, xs, bias; };
+#if TENSOR
+template <typename W> void mul_(device float* x, device W* w, device float* y, device const bfloat* bb, device const float* bf, constant Mul& p, uint2 tg, uint lane) {
+    typedef dextents<int, 2> E;
+    tensor<device float, E, tensor_inline> A(x, E(p.k, p.m), array<int, 2>{1, p.xs});
+    tensor<device W, E, tensor_inline> B(w, E(p.k, p.n), array<int, 2>{1, p.k});
+    tensor<device float, E, tensor_inline> C(y, E(p.n, p.m), array<int, 2>{1, p.n});
+    constexpr auto d = matmul2d_descriptor(32, 64, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<d, execution_simdgroups<4>> op;
+    auto a = A.slice(0, int(tg.y) * 32); auto b = B.slice(0, int(tg.x) * 64); auto c = C.slice(int(tg.x) * 64, int(tg.y) * 32);
+    op.run(a, b, c);
+    if (p.bias) {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint i = lane; i < 2048; i += 128) {
+            int r = int(tg.y * 32 + i / 64), q = int(tg.x * 64 + i % 64);
+            if (r < p.m && q < p.n) y[r * p.n + q] += p.bias == 1 ? float(bb[q]) : bf[q];
+        }
+    }
+}
+#else
+// 32 rows by 64 columns for 128 lanes: each group of 32 lanes takes 16 columns
+template <typename W> void mul_(device const float* x, device const W* w, device float* y, device const bfloat* bb, device const float* bf, constant Mul& p, uint2 tg, uint lane, uint sg, threadgroup float* all) {
+    int r0 = int(tg.y) * 32, q0 = int(tg.x) * 64 + int(sg) * 16, me = int(lane % 32), rows = min(p.m - r0, 32), cols = min(p.n - q0, 16); if (cols <= 0) return;
+    threadgroup float* o = all + sg * 512; x += r0 * p.xs; w += q0 * p.k;
+    if (cols == 16 && p.k % 8 == 0) squares<2>((rows + 7) / 8, x, p.xs, w, p.k, o, 16); else leftover(x, p.xs, w, p.k, 1, p.k, 0, rows, 0, cols, o, 16, uint(me));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (cols == 16) {
+        float4 b[4] = {0, 0, 0, 0}; if (p.bias) for (int i = 0; i < 16; i++) b[i / 4][i % 4] = p.bias == 1 ? one(bb + q0 + i) : bf[q0 + i];
+        for (int i = me; i < rows * 4; i += 32) *(device packed_float4*)(y + (r0 + i / 4) * p.n + q0 + i % 4 * 4) = *(threadgroup float4*)(o + i * 4) + b[i % 4];
+    } else for (int i = me; i < rows * 16; i += 32) { int q = i % 16; if (q < cols) y[(r0 + i / 16) * p.n + q0 + q] = o[i] + (p.bias == 0 ? 0.0f : p.bias == 1 ? one(bb + q0 + q) : bf[q0 + q]); }
+}
+#define mul_(x, w, y, bb, bf, p, tg, lane) threadgroup float all[2048]; mul_(x, w, y, bb, bf, p, tg, lane, sg, all)
+#endif
+ROOM(128) kernel void mul(device float* x [[buffer(0)]], device bfloat* w [[buffer(1)]], device float* y [[buffer(2)]], device const bfloat* b [[buffer(3)]], constant Mul& p [[buffer(4)]], TG, LANE, uint sg [[simdgroup_index_in_threadgroup]]) { mul_(x, w, y, b, (device const float*)b, p, tg, lane); }
+ROOM(128) kernel void mulf(device float* x [[buffer(0)]], device float* w [[buffer(1)]], device float* y [[buffer(2)]], device const float* b [[buffer(3)]], constant Mul& p [[buffer(4)]], TG, LANE, uint sg [[simdgroup_index_in_threadgroup]]) { mul_(x, w, y, (device const bfloat*)b, b, p, tg, lane); }
+
+// one row only: limited by how fast memory is read, so 8 rows of w per group of 32 lanes
+ROOM(128) kernel void vec(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]], device float* y [[buffer(2)]], device const bfloat* b [[buffer(3)]], constant Mul& p [[buffer(4)]],
+    TG, uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint r0 = (tg.x * 4 + sg) * 8, k4 = uint(p.k) / 4;
+    if (r0 >= uint(p.n)) return;
+    float s[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = lane; j < k4; j += 32) {
+        float4 v = x[j];
+        #pragma unroll
+        for (uint r = 0; r < 8; r++) s[r] += dot(v, float4(w[(r0 + r) * k4 + j]));
+    }
+    #pragma unroll
+    for (uint r = 0; r < 8; r++) { float t = simd_sum(s[r]); if (lane == r && r0 + r < uint(p.n)) y[r0 + r] = t + (p.bias ? float(b[r0 + r]) : 0.0f); }
+}
+
+struct P4 { int a, b, c, d, e, f, g, h; };
+inline float one8(device const bfloat* w) { return as_type<float>(uint(*(device const ushort*)w) << 16); }
+// ---- the voice model made light for Macs with little memory: 8 bits a number, one scale every 64; the scales (halves) follow the table
+struct Light { int m, k, n, xs, bias; };
+ROOM(32) kernel void lighten(device const bfloat* w [[buffer(0)]], device char* y [[buffer(1)]], device half* s [[buffer(2)]], constant P4& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint at = tg.y * p.a + tg.x * 64; float2 v; v.x = one8(w + at + lane); v.y = one8(w + at + 32 + lane);
+    float top = simd_max(max(fabs(v.x), fabs(v.y))); half z = half(top / 127.0f); if (float(z) * 127.0f < top) z = as_type<half>(ushort(as_type<ushort>(z) + 1));
+    float2 r = z > 0 ? clamp(rint(v / float(z)), -127.0f, 127.0f) : float2(0); y[at + lane] = char(r.x); y[at + 32 + lane] = char(r.y);
+    if (lane == 0) s[tg.y * (p.a / 64) + tg.x] = z;
+}
+// one row only, as in `vec`
+ROOM(128) kernel void vec8(device const float4* x [[buffer(0)]], device const char4* w [[buffer(1)]], device float* y [[buffer(2)]], device const bfloat* b [[buffer(3)]], device const half* z [[buffer(4)]], constant Light& p [[buffer(5)]],
+    TG, uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint r0 = (tg.x * 4 + sg) * 8, k4 = uint(p.k) / 4;
+    if (r0 >= uint(p.n)) return;
+    float s[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = lane; j < k4; j += 32) {
+        float4 v = x[j];
+        #pragma unroll
+        for (uint r = 0; r < 8; r++) s[r] += dot(v, float4(w[(r0 + r) * k4 + j])) * float(z[(r0 + r) * (k4 / 16) + j / 16]);
+    }
+    #pragma unroll
+    for (uint r = 0; r < 8; r++) { float t = simd_sum(s[r]); if (lane == r && r0 + r < uint(p.n)) y[r0 + r] = t + (p.bias ? one8(b + r0 + r) : 0.0f); }
+}
+template <int R> inline void lit(device const float* x, int xs, device const char* w, device const half* z, int k, threadgroup float* t, threadgroup float* o, int l) {
+    simdgroup_matrix<float, 8, 8> a[R][2]; for (int r = 0; r < R; r++) for (int c = 0; c < 2; c++) a[r][c] = simdgroup_matrix<float, 8, 8>(0);
+    int q = l / 2, part = l % 2 * 32; device const char* f = w + q * k + part; device const half* zz = z + q * (k / 64);
+    for (int b = 0; b < k; b += 64) {
+        float sc = float(zz[b / 64]);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) *(threadgroup float4*)(t + q * 64 + part + j * 4) = float4(*(device const char4*)(f + b + j * 4)) * sc;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int s = 0; s < 64; s += 8) {
+            simdgroup_matrix<float, 8, 8> u, v[2]; simdgroup_load(v[0], t + s, 64, ulong2(0), true); simdgroup_load(v[1], t + 512 + s, 64, ulong2(0), true);
+            #pragma unroll
+            for (int r = 0; r < R; r++) { simdgroup_load(u, x + r * 8 * xs + b + s, xs); simdgroup_multiply_accumulate(a[r][0], u, v[0], a[r][0]); simdgroup_multiply_accumulate(a[r][1], u, v[1], a[r][1]); }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int r = 0; r < R; r++) for (int c = 0; c < 2; c++) simdgroup_store(a[r][c], o + r * 128 + c * 8, 16);
+}
+// 32 rows by 16 columns; k is a multiple of 64, n of 16
+ROOM(32) kernel void mul_light(device const float* x [[buffer(0)]], device const char* w [[buffer(1)]], device float* y [[buffer(2)]], device const bfloat* b [[buffer(3)]], device const half* z [[buffer(4)]], constant Light& p [[buffer(5)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float t[1024], o[512]; int r0 = int(tg.y) * 32, q0 = int(tg.x) * 16, l = int(lane), rows = min(p.m - r0, 32), R = (rows + 7) / 8; x += r0 * p.xs; w += q0 * p.k; z += q0 * (p.k / 64);
+    if (R == 4) lit<4>(x, p.xs, w, z, p.k, t, o, l); else if (R == 3) lit<3>(x, p.xs, w, z, p.k, t, o, l); else if (R == 2) lit<2>(x, p.xs, w, z, p.k, t, o, l); else lit<1>(x, p.xs, w, z, p.k, t, o, l);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = l; i < rows * 16; i += 32) y[(r0 + i / 16) * p.n + q0 + i % 16] = o[i] + (p.bias ? one8(b + q0 + i % 16) : 0.0f);
+}
+
+// root-mean-square norm of each row
+ROOM(32) kernel void norm(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p.a; device const float* r = x + tg.x * n; device float* o = y + tg.x * n;
+    float s = 0; for (uint i = lane; i < n; i += 32) s += r[i] * r[i];
+    float k = rsqrt(simd_sum(s) / float(n) + 1e-5f);
+    for (uint i = lane; i < n; i += 32) o[i] = r[i] * k * float(w[i]);
+}
+#define EACH uint i = tg.x * 256 + lane; if (i >= uint(p.a)) return;
+ROOM(256) kernel void add(device const float* x [[buffer(0)]], device const float* z [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) { EACH y[i] = x[i] + z[i]; }
+ROOM(256) kernel void gated(device const float* x [[buffer(0)]], device const float* z [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) { EACH y[i] = x[i] / (1.0f + exp(-x[i])) * z[i]; }
+ROOM(256) kernel void silu(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = x[i] / (1.0f + exp(-x[i])); }
+ROOM(256) kernel void tanh_(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = precise::tanh(x[i]); }
+ROOM(256) kernel void fsq(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = rint(precise::tanh(x[i]) * 9.0f) / 9.0f; }
+
+// turns queries and keys by their place: rows of `heads` x 128; the place is first + row % group
+struct Rope { int rows, heads, first, group; };
+ROOM(256) kernel void rope(device float* x [[buffer(0)]], device const float* cs [[buffer(1)]], constant Rope& p [[buffer(2)]], TG, LANE) {
+    uint total = uint(p.rows * p.heads); uint h = tg.x * 4 + lane / 64, i = lane % 64; if (h >= total) return;
+    uint at = uint(p.first) + (h / uint(p.heads)) % uint(p.group);
+    device float* v = x + h * 128; float c = cs[at * 128 + i], s = cs[at * 128 + 64 + i], a = v[i], b = v[i + 64];
+    v[i] = a * c - b * s; v[i + 64] = b * c + a * s;
+}
+
+// each query looks at the keys of its own group; `causal` hides what comes later; two heads of keys serve sixteen of queries
+struct Att { int rows, group, first, causal; };
+ROOM(128) kernel void attend(device const float4* q [[buffer(0)]], device const float4* k [[buffer(1)]], device const float4* v [[buffer(2)]], device float4* y [[buffer(3)]], constant Att& p [[buffer(4)]],
+    TG, uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tg.y, head = tg.x * 4 + sg, kv = head / 8;
+    uint base = p.causal ? 0 : row / uint(p.group) * uint(p.group), n = p.causal ? uint(p.first) + row + 1 : uint(p.group);
+    device const float4* qq = q + (row * 16 + head) * 32; float4 mine = qq[lane];
+    device const float4* kk = k + (base * 2 + kv) * 32; device const float4* vv = v + (base * 2 + kv) * 32;
+    // softmax while walking: keep the running peak and rescale
+    float peak = -INFINITY, sum = 0; float4 out = 0;
+    for (uint j = 0; j < n; j++) {
+        float s = simd_sum(dot(mine, kk[j * 64 + lane])) * 0.08838834764831845f;
+        float m = max(peak, s), f = exp(peak - m), e = exp(s - m);
+        out = out * f + vv[j * 64 + lane] * e; sum = sum * f + e; peak = m;
+    }
+    y[(row * 16 + head) * 32 + lane] = out / sum;
+}
+
+// sound decoder pieces; rows are moments, columns are channels
+ROOM(256) kernel void snake(device const float* x [[buffer(0)]], device const float* al [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) {
+    EACH float a = al[i % uint(p.b)], s = precise::sin(a * x[i]); y[i] = x[i] + s * s / (a + 1e-9f);
+}
+ROOM(256) kernel void scale(device const float* x [[buffer(0)]], device const float* m [[buffer(1)]], device const float* b [[buffer(2)]], device float* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, LANE) { EACH uint c = i % uint(p.b); y[i] = x[i] * m[c] + b[c]; }
+// 7 taps per channel, looking back only
+ROOM(256) kernel void depth(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* b [[buffer(2)]], device float* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, LANE) {
+    EACH int c = int(i % uint(p.b)); float s = b[c];
+    for (int j = 0; j < 7; j++) { int at = int(i) - (6 - j) * p.c * p.b; if (at >= 0) s += x[at] * w[c * 7 + j]; }
+    y[i] = s;
+}
+
+ROOM(256) kernel void copy(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = x[i]; }
+// lays out the 11 rows of the sound painter, twice: with the meaning and without it
+ROOM(256) kernel void seat(device const float* mu [[buffer(0)]], device const float* t [[buffer(1)]], device const float* c [[buffer(2)]], device const float* x [[buffer(3)]], device float* y [[buffer(4)]], constant P4& p [[buffer(5)]], TG, LANE) {
+    EACH uint r = i / 1024, q = i % 1024, k = r % 11;
+    y[i] = k < 2 ? (r < 11 ? mu[k * 1024 + q] : 0.0f) : k == 2 ? t[q] : k < 7 ? c[(k - 3) * 1024 + q] : x[(k - 7) * 1024 + q];
+}
+// groups of five rows: a marker, then four slices of sound
+ROOM(256) kernel void five(device const float* m [[buffer(0)]], device const float* x [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) {
+    EACH uint r = i / 1024, q = i % 1024; y[i] = r % 5 == 0 ? m[q] : x[(r / 5 * 4 + r % 5 - 1) * 1024 + q];
+}
+// guidance with the optimal scale, then a step along the flow
+struct Guide { float cfg, dt; };
+ROOM(32) kernel void guide(device const float* f [[buffer(0)]], device const float* x [[buffer(1)]], device float* y [[buffer(2)]], constant Guide& p [[buffer(3)]], uint lane [[thread_index_in_simdgroup]]) {
+    float a = 0, b = 0;
+    for (uint i = lane; i < 256; i += 32) { a += f[i] * f[i + 256]; b += f[i + 256] * f[i + 256]; }
+    float s = simd_sum(a) / (simd_sum(b) + 1e-8f);
+    for (uint i = lane; i < 256; i += 32) { float u = f[i + 256] * s; y[i] = x[i] - p.dt * (u + p.cfg * (f[i] - u)); }
+}
+// ---- the ear: weights of 8 bits read straight from the original file, y = scale * (x*w - zero * sum of x) + bias
+struct Mul8 { int m, k, n, bias; float scale, zero; };
+#if TENSOR
+#define SHARED
+// the inputs are halves and the tiles small: four times faster on this card than plain reals
+template <bool across> void mul8_(device half* x, device uchar* w, device float* y, device const float* b, device const float* sums, constant Mul8& p, uint2 tg, uint lane) {
+    typedef dextents<int, 2> E;
+    tensor<device half, E, tensor_inline> A(x, E(p.k, p.m), array<int, 2>{1, p.k});
+    tensor<device float, E, tensor_inline> C(y, E(p.n, p.m), array<int, 2>{1, p.n});
+    auto a = A.slice(0, int(tg.y) * 32); auto c = C.slice(int(tg.x) * 32, int(tg.y) * 32);
+    constexpr auto d = matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), false, across, false);
+    matmul2d<d, execution_simdgroups<1>> op;
+    if (across) { tensor<device uchar, E, tensor_inline> B(w, E(p.k, p.n), array<int, 2>{1, p.k}); auto q = B.slice(0, int(tg.x) * 32); op.run(a, q, c); }
+    else { tensor<device uchar, E, tensor_inline> B(w, E(p.n, p.k), array<int, 2>{1, p.n}); auto q = B.slice(int(tg.x) * 32, 0); op.run(a, q, c); }
+    threadgroup_barrier(mem_flags::mem_device);
+    int q = int(tg.x * 32 + lane); if (q >= p.n) return;
+    for (int r = int(tg.y) * 32; r < min(int(tg.y) * 32 + 32, p.m); r++) { device float& o = y[r * p.n + q]; o = p.scale * (o - p.zero * sums[r]) + (p.bias ? b[q] : 0.0f); }
+}
+#else
+// 32 columns are widened 32 numbers at a time; the inputs are read where they lie
+template <bool across, int R> inline void eight(device const half* x, device const uchar* w, int k, int n, threadgroup half* t, threadgroup float* o, int l) {
+    Square a[R][4]; for (int r = 0; r < R; r++) for (int c = 0; c < 4; c++) a[r][c] = Square(0);
+    for (int b = 0; b < k; b += 32) {
+        device const uchar* f = across ? w + l * k + b : w + (b + l) * n;
+        if (across ? b + 32 <= k : b + l < k) { UNROLL for (int j = 0; j < 8; j++) *(threadgroup half4*)(t + l * 32 + j * 4) = half4(uchar4(*(device const packed_uchar4*)(f + j * 4))); }
+        else if (across) for (int j = 0; j < k - b; j++) t[l * 32 + j] = half(f[j]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int s = 0; s < 32 && b + s < k; s += 8) {
+            simdgroup_half8x8 u[R], v[4];
+            UNROLL for (int r = 0; r < R; r++) simdgroup_load(u[r], x + r * 8 * k + b + s, k);
+            UNROLL for (int c = 0; c < 4; c++) { if (across) simdgroup_load(v[c], t + c * 256 + s, 32, ulong2(0), true); else simdgroup_load(v[c], t + s * 32 + c * 8, 32); }
+            UNROLL for (int r = 0; r < R; r++) UNROLL for (int c = 0; c < 4; c++) simdgroup_multiply_accumulate(a[r][c], u[r], v[c], a[r][c]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int r = 0; r < R; r++) for (int c = 0; c < 4; c++) simdgroup_store(a[r][c], o + r * 256 + c * 8, 32);
+}
+template <bool across> void mul8_(device const half* x, device const uchar* w, device float* y, device const float* b, device const float* sums, constant Mul8& p, uint2 tg, uint lane, threadgroup half* t, threadgroup float* o) {
+    int r0 = int(tg.y) * 32, q0 = int(tg.x) * 32, l = int(lane), rows = min(p.m - r0, 32), cols = min(p.n - q0, 32), R = (rows + 7) / 8;
+    x += r0 * p.k; w += across ? q0 * p.k : q0;
+    if (cols < 32 || p.k % 8) leftover(x, p.k, w, across ? p.k : 1, across ? 1 : p.n, p.k, 0, rows, 0, cols, o, 32, lane);
+    else if (R == 4) eight<across, 4>(x, w, p.k, p.n, t, o, l); else if (R == 3) eight<across, 3>(x, w, p.k, p.n, t, o, l); else if (R == 2) eight<across, 2>(x, w, p.k, p.n, t, o, l); else eight<across, 1>(x, w, p.k, p.n, t, o, l);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (l >= cols) return; float add = p.bias ? b[q0 + l] : 0.0f;
+    for (int r = 0; r < rows; r++) y[(r0 + r) * p.n + q0 + l] = p.scale * (o[r * 32 + l] - p.zero * sums[r0 + r]) + add;
+}
+#define mul8_ threadgroup half t[1024]; threadgroup float o[1024]; mul8_
+#define SHARED , t, o
+#endif
+#define M8 (device half* x [[buffer(0)]], device uchar* w [[buffer(1)]], device float* y [[buffer(2)]], device const float* b [[buffer(3)]], device const float* sums [[buffer(4)]], constant Mul8& p [[buffer(5)]], TG, LANE)
+ROOM(32) kernel void mul8 M8 { mul8_<false>(x, w, y, b, sums, p, tg, lane SHARED); }
+ROOM(32) kernel void mul8t M8 { mul8_<true>(x, w, y, b, sums, p, tg, lane SHARED); }
+ROOM(32) kernel void sums(device const half4* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p.a / 4; float s = 0; for (uint i = lane; i < n; i += 32) s += dot(float4(x[tg.x * n + i]), float4(1));
+    s = simd_sum(s); if (lane == 0) y[tg.x] = s;
+}
+ROOM(256) kernel void thin(device const float* x [[buffer(0)]], device half* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = half(x[i]); }
+ROOM(256) kernel void silu8(device const float* x [[buffer(0)]], device half* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = half(x[i] / (1.0f + exp(-x[i]))); }
+// centred and scaled norm of each row; w holds the gains, then the shifts
+template <typename O> void level_(device const float* x, device const float* w, device O* y, constant P4& p, uint2 tg, uint lane) {
+    uint n = p.a; device const float* r = x + tg.x * n; device O* o = y + tg.x * n;
+    float s = 0; for (uint i = lane; i < n; i += 32) s += r[i];
+    float m = simd_sum(s) / float(n), v = 0; for (uint i = lane; i < n; i += 32) { float d = r[i] - m; v += d * d; }
+    float k = rsqrt(simd_sum(v) / float(n) + 1e-5f);
+    for (uint i = lane; i < n; i += 32) o[i] = O((r[i] - m) * k * w[i] + w[n + i]);
+}
+ROOM(32) kernel void level(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device half* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) { level_(x, w, y, p, tg, lane); }
+ROOM(32) kernel void level_out(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) { level_(x, w, y, p, tg, lane); }
+ROOM(256) kernel void add_half(device const float* x [[buffer(0)]], device const float* z [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) { EACH y[i] = x[i] + 0.5f * z[i]; }
+ROOM(256) kernel void relu(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = max(x[i], 0.0f); }
+ROOM(256) kernel void halve(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH uint r = i / 1024, c = i % 1024; device const float* v = x + r * 2048; y[i] = v[c] / (1.0f + exp(-v[1024 + c])); }
+// 9 taps per channel, four on each side; p.b rows
+ROOM(256) kernel void depth9(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* b [[buffer(2)]], device half* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, LANE) {
+    EACH int r = int(i / 1024), c = int(i % 1024); float s = 0;
+    for (int j = 0; j < 9; j++) { int at = r + j - 4; if (at >= 0 && at < p.b) s += x[at * 1024 + c] * w[c * 9 + j]; }
+    s += b[c]; y[i] = half(s / (1.0f + exp(-s)));
+}
+// 3x3, every second place, on a picture of p.b by p.c with one channel (p.d = 1) or 256; out: moment, height, channel
+ROOM(256) kernel void shrink(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* b [[buffer(2)]], device float* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, LANE) {
+    EACH int c = int(i % 256), f = int(i / 256) % ((p.c + 1) / 2), t = int(i / 256) / ((p.c + 1) / 2); float s = b[c];
+    for (int u = 0; u < 3; u++) for (int v = 0; v < 3; v++) { int a = t * 2 + u - 1, q = f * 2 + v - 1; if (a >= 0 && a < p.b && q >= 0 && q < p.c) s += w[c * 9 + u * 3 + v] * (p.d == 1 ? x[a * p.c + q] : x[(a * p.c + q) * 256 + c]); }
+    y[i] = p.d == 1 ? max(s, 0.0f) : s;
+}
+ROOM(256) kernel void turn16(device const float* x [[buffer(0)]], device half* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH uint r = i / 4096, c = i % 4096; y[i] = half(max(x[r * 4096 + (c % 16) * 256 + c / 16], 0.0f)); }
+// eight heads; each moment looks at all the others, weighing also how far they are (r: distances from far ahead to far behind)
+ROOM(128) kernel void look(device const float4* q [[buffer(0)]], device const float4* k [[buffer(1)]], device const float4* v [[buffer(2)]], device const float4* r [[buffer(3)]], device const float4* uv [[buffer(4)]], device half4* y [[buffer(5)]], constant P4& p [[buffer(6)]],
+    TG, uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p.a, row = tg.y, head = tg.x * 4 + sg, h = head * 32 + lane;
+    float4 qq = q[row * 256 + h], a = qq + uv[h], b = qq + uv[256 + h];
+    float peak = -INFINITY, sum = 0; float4 out = 0;
+    for (uint j = 0; j < n; j++) {
+        float s = simd_sum(dot(a, k[j * 256 + h]) + dot(b, r[(n - 1 - row + j) * 256 + h])) * 0.08838834764831845f;
+        float m = max(peak, s), f = exp(peak - m), e = exp(s - m);
+        out = out * f + v[j * 256 + h] * e; sum = sum * f + e; peak = m;
+    }
+    y[row * 256 + h] = half4(out / sum);
+}
+// ---- the editor: packed weights of 4, 5, 6 and 8 bits (blocks of 256), widened on the fly
+inline half4 low(uchar4 v, uint s) { return half4((v >> uchar(s)) & uchar4(15)); }
+template <int K> inline void widen(device const uchar* b, uint lane, thread half4& u, thread half4& v);
+inline void scales4(device const uchar* b, uint sub, thread float& sc, thread float& mn) {
+    float d = *(device const half*)b, m = *(device const half*)(b + 2); device const uchar* q = b + 4;
+    uint a, c; if (sub < 4) { a = q[sub] & 63; c = q[4 + sub] & 63; } else { a = (q[4 + sub] & 15) | ((q[sub - 4] >> 6) << 4); c = (q[4 + sub] >> 4) | ((q[sub] >> 6) << 4); }
+    sc = d * float(a); mn = m * float(c);
+}
+template <> inline void widen<4>(device const uchar* b, uint lane, thread half4& u, thread half4& v) {
+    float sc, mn; scales4(b, lane / 4, sc, mn); device const uchar4* q = (device const uchar4*)(b + 16 + lane / 8 * 32 + lane % 4 * 8); uint s = lane / 4 % 2 * 4;
+    u = half4(float4(low(q[0], s)) * sc - mn); v = half4(float4(low(q[1], s)) * sc - mn);
+}
+template <> inline void widen<5>(device const uchar* b, uint lane, thread half4& u, thread half4& v) {
+    float sc, mn; scales4(b, lane / 4, sc, mn); uint off = lane % 4 * 8, s = lane / 4 % 2 * 4; uchar bit = uchar(lane / 4);
+    device const uchar4* h = (device const uchar4*)(b + 16 + off); device const uchar4* q = (device const uchar4*)(b + 48 + lane / 8 * 32 + off);
+    u = half4(float4(low(q[0], s) + half4((h[0] >> bit) & uchar4(1)) * 16.0h) * sc - mn); v = half4(float4(low(q[1], s) + half4((h[1] >> bit) & uchar4(1)) * 16.0h) * sc - mn);
+}
+template <> inline void widen<6>(device const uchar* b, uint lane, thread half4& u, thread half4& v) {
+    uint sub = lane / 4 % 4, off = lane % 4 * 8, s = sub / 2 * 4, t = sub * 2; float sc = float(as_type<half>(ushort(b[208] | (ushort(b[209]) << 8)))) * float(as_type<char>(b[192 + lane / 2]));
+    device const packed_uchar4* q = (device const packed_uchar4*)(b + lane / 16 * 64 + sub % 2 * 32 + off); device const packed_uchar4* h = (device const packed_uchar4*)(b + 128 + lane / 16 * 32 + off);
+    u = half4(float4(low(uchar4(q[0]), s) + half4((uchar4(h[0]) >> uchar(t)) & uchar4(3)) * 16.0h - 32.0h) * sc); v = half4(float4(low(uchar4(q[1]), s) + half4((uchar4(h[1]) >> uchar(t)) & uchar4(3)) * 16.0h - 32.0h) * sc);
+}
+template <> inline void widen<8>(device const uchar* b, uint lane, thread half4& u, thread half4& v) {
+    device const uchar* c = b + lane / 4 * 34; half sc = as_type<half>(ushort(c[0] | (ushort(c[1]) << 8))); device const packed_char4* q = (device const packed_char4*)(c + 2 + lane % 4 * 8);
+    u = half4(char4(q[0])) * sc; v = half4(char4(q[1])) * sc;
+}
+template <> inline void widen<32>(device const uchar* b, uint lane, thread half4& u, thread half4& v) { device const float4* f = (device const float4*)b + lane * 2; u = half4(f[0]); v = half4(f[1]); }
+struct Pk { int m, k, n, size; };
+// four columns of the table at a time, against M rows
+template <int K, int M> ROOM(32) kernel void packed(device const half4* x [[buffer(0)]], device const uchar* w [[buffer(1)]], device float* y [[buffer(2)]], constant Pk& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    float acc[4][M]; for (int o = 0; o < 4; o++) for (int r = 0; r < M; r++) acc[o][r] = 0;
+    uint blocks = p.k / 256, first = tg.y * M, wide = uint(p.k) / 4;
+    for (uint b = 0; b < blocks; b++) {
+        half4 xa[M], xb[M];
+        #pragma unroll
+        for (uint r = 0; r < M; r++) { uint row = min(first + r, uint(p.m) - 1) * wide + b * 64 + lane * 2; xa[r] = x[row]; xb[r] = x[row + 1]; }
+        #pragma unroll
+        for (uint o = 0; o < 4; o++) {
+            half4 u, v; widen<K>(w + ((tg.x * 4 + o) * blocks + b) * uint(p.size), lane, u, v);
+            #pragma unroll
+            for (uint r = 0; r < M; r++) acc[o][r] += float(dot(xa[r], u)) + float(dot(xb[r], v));
+        }
+    }
+    for (uint o = 0; o < 4; o++) for (uint r = 0; r < M; r++) { float s = simd_sum(acc[o][r]); if (lane == 0 && first + r < uint(p.m)) y[(first + r) * p.n + tg.x * 4 + o] = s; }
+}
+#define PACKED(K) template [[host_name("p" #K "one")]] kernel void packed<K, 1>(device const half4*, device const uchar*, device float*, constant Pk&, uint2, uint); template [[host_name("p" #K "many")]] kernel void packed<K, 8>(device const half4*, device const uchar*, device float*, constant Pk&, uint2, uint);
+PACKED(4) PACKED(5) PACKED(6) PACKED(8) PACKED(32)
+
+ROOM(32) kernel void rms(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device half* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p.a; device const float* r = x + tg.x * n; device half* o = y + tg.x * n;
+    float s = 0; for (uint i = lane; i < n; i += 32) s += r[i] * r[i];
+    float k = rsqrt(simd_sum(s) / float(n) + 1e-6f); for (uint i = lane; i < n; i += 32) o[i] = half(r[i] * k * w[i]);
+}
+ROOM(256) kernel void gate8(device const float* x [[buffer(0)]], device const float* z [[buffer(1)]], device half* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) { EACH y[i] = half(x[i] / (1.0f + exp(-x[i])) * z[i]); }
+// four taps looking back; the first three rows of x come from before; p.b numbers a row
+ROOM(256) kernel void taps4(device const float* x [[buffer(0)]], device const float4* w [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) {
+    EACH uint n = p.b, c = i % n; float s = dot(w[c], float4(x[i], x[i + n], x[i + n * 2], x[i + n * 3])); y[i] = s / (1.0f + exp(-s));
+}
+// questions and keys to length one, head by head; p.a numbers a row
+ROOM(32) kernel void unit(device float4* x [[buffer(0)]], constant P4& p [[buffer(1)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    device float4* v = x + tg.y * (p.a / 4) + tg.x * 32; float k = rsqrt(simd_sum(dot(v[lane], v[lane])) + 1e-6f); v[lane] *= tg.x < 16 ? k * 0.08838834764831845f : k;
+}
+// a memory of 128 by 128 for each of p.c heads, forgetting and correcting itself at every row; kept as it was after row p.b.
+// questions and keys come in 16 heads: with more heads of values, neighbours share them
+ROOM(32) kernel void recall(device const float* x [[buffer(0)]], device const float* al [[buffer(1)]], device const float* be [[buffer(2)]], device const float* a [[buffer(3)]], device const float* dt [[buffer(4)]], device const float4* s0 [[buffer(5)]], device float4* s1 [[buffer(6)]],
+    device float* y [[buffer(7)]], constant P4& p [[buffer(8)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint hs = p.c, row = 4096 + hs * 128, at = tg.x * 32 + lane, h = at / 128, hk = h % 16; float4 s[32]; for (uint i = 0; i < 32; i++) s[i] = s0[at * 32 + i];
+    for (uint t = 0; t < uint(p.a); t++) {
+        device const float4* q = (device const float4*)(x + t * row + hk * 128); device const float4* k = q + 512; float v = x[t * row + 4096 + at];
+        float u = al[t * hs + h] + dt[h], g = exp(a[h] * (u > 20.0f ? u : log(1.0f + exp(u)))), b = 1.0f / (1.0f + exp(-be[t * hs + h])), m = 0, o = 0;
+        for (uint i = 0; i < 32; i++) { s[i] *= g; m += dot(s[i], k[i]); }
+        float d = (v - m) * b; for (uint i = 0; i < 32; i++) { s[i] += k[i] * d; o += dot(s[i], q[i]); }
+        y[t * hs * 128 + at] = o; if (t + 1 == uint(p.b)) for (uint i = 0; i < 32; i++) s1[at * 32 + i] = s[i];
+    }
+}
+// each of p.a heads evened out, then opened or closed by its gate
+ROOM(32) kernel void close16(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* z [[buffer(2)]], device half* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint at = (tg.y * p.a + tg.x) * 128; float s = 0; for (uint i = lane; i < 128; i += 32) s += x[at + i] * x[at + i];
+    float k = rsqrt(simd_sum(s) / 128.0f + 1e-6f); for (uint i = lane; i < 128; i += 32) { float g = z[at + i]; y[at + i] = half(x[at + i] * k * w[i] * g / (1.0f + exp(-g))); }
+}
+// heads of 256 numbers, p.b apart: evened out, the first 64 turned by their place
+ROOM(32) kernel void spin(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* fr [[buffer(2)]], device float* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    device const float* r = x + tg.y * p.c * p.b + tg.x * p.b; device float* o = y + (tg.y * p.c + tg.x) * 256; float s = 0; for (uint i = lane; i < 256; i += 32) s += r[i] * r[i];
+    float k = rsqrt(simd_sum(s) / 256.0f + 1e-6f), a = r[lane] * k * w[lane], b = r[lane + 32] * k * w[lane + 32], t = float(p.a + int(tg.y)) * fr[lane], c = cos(t), n = sin(t);
+    o[lane] = a * c - b * n; o[lane + 32] = b * c + a * n; for (uint i = lane + 64; i < 256; i += 32) o[i] = r[i] * k * w[i];
+}
+// p.b heads of questions, every four share one of keys; the gate sits beside each question
+ROOM(32) kernel void seek(device const float4* q [[buffer(0)]], device const float4* k [[buffer(1)]], device const float4* v [[buffer(2)]], device const float4* g [[buffer(3)]], device half4* y [[buffer(4)]], constant P4& p [[buffer(5)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p.a + tg.y + 1, h = tg.x, kv = h / 4 * 64; device const float4* qq = q + (tg.y * p.b + h) * 64; float4 a = qq[lane], b = qq[lane + 32], oa = 0, ob = 0; float peak = -INFINITY, sum = 0;
+    for (uint j = 0; j < n; j++) {
+        device const float4* kk = k + j * p.b * 16 + kv; device const float4* vv = v + j * p.b * 16 + kv;
+        float s = simd_sum(dot(a, kk[lane]) + dot(b, kk[lane + 32])) * 0.0625f, m = max(peak, s), f = exp(peak - m), e = exp(s - m);
+        oa = oa * f + vv[lane] * e; ob = ob * f + vv[lane + 32] * e; sum = sum * f + e; peak = m;
+    }
+    device const float4* gg = g + (tg.y * p.b + h) * 128 + 64; device half4* o = y + (tg.y * p.b + h) * 64;
+    o[lane] = half4(oa / sum / (1.0f + exp(-gg[lane]))); o[lane + 32] = half4(ob / sum / (1.0f + exp(-gg[lane + 32])));
+}
+// a whole block of one column, widened by one lane
+template <int K> inline void column(device const uchar* b, threadgroup half4* o);
+inline void scales8(device const uint* u, thread half4& s0, thread half4& s1, thread half4& m0, thread half4& m1) {
+    float2 d = float2(as_type<half2>(u[0])); const uint k = 0x3f3f3f3f, n = 0x0f0f0f0f, h = 0x30303030;
+    s0 = half4(float4(as_type<uchar4>(u[1] & k)) * d.x); s1 = half4(float4(as_type<uchar4>((u[3] & n) | ((u[1] >> 2) & h))) * d.x);
+    m0 = half4(float4(as_type<uchar4>(u[2] & k)) * d.y); m1 = half4(float4(as_type<uchar4>(((u[3] >> 4) & n) | ((u[2] >> 2) & h))) * d.y);
+}
+template <> inline void column<4>(device const uchar* b, threadgroup half4* o) {
+    device const uint* u = (device const uint*)b; half4 s[2], m[2]; scales8(u, s[0], s[1], m[0], m[1]);
+    for (uint p = 0; p < 4; p++) {
+        half sa = s[p / 2][p % 2 * 2], sb = s[p / 2][p % 2 * 2 + 1], ma = m[p / 2][p % 2 * 2], mb = m[p / 2][p % 2 * 2 + 1]; uint4 q[2] = {*(device const packed_uint4*)(u + 4 + p * 8), *(device const packed_uint4*)(u + 8 + p * 8)};
+        #pragma unroll
+        for (uint i = 0; i < 8; i++) { uint v = q[i / 4][i % 4]; o[p * 16 + i] = half4(as_type<uchar4>(v & 0x0f0f0f0fu)) * sa - ma; o[p * 16 + 8 + i] = half4(as_type<uchar4>((v >> 4) & 0x0f0f0f0fu)) * sb - mb; }
+    }
+}
+template <> inline void column<5>(device const uchar* b, threadgroup half4* o) {
+    device const uint* u = (device const uint*)b; half4 s[2], m[2]; scales8(u, s[0], s[1], m[0], m[1]); uint4 h[2] = {*(device const packed_uint4*)(u + 4), *(device const packed_uint4*)(u + 8)};
+    for (uint p = 0; p < 4; p++) {
+        half sa = s[p / 2][p % 2 * 2], sb = s[p / 2][p % 2 * 2 + 1], ma = m[p / 2][p % 2 * 2], mb = m[p / 2][p % 2 * 2 + 1]; uint4 q[2] = {*(device const packed_uint4*)(u + 12 + p * 8), *(device const packed_uint4*)(u + 16 + p * 8)};
+        #pragma unroll
+        for (uint i = 0; i < 8; i++) { uint v = q[i / 4][i % 4], w = h[i / 4][i % 4] >> (p * 2); o[p * 16 + i] = half4(as_type<uchar4>((v & 0x0f0f0f0fu) | ((w & 0x01010101u) << 4))) * sa - ma; o[p * 16 + 8 + i] = half4(as_type<uchar4>(((v >> 4) & 0x0f0f0f0fu) | ((w & 0x02020202u) << 3))) * sb - mb; }
+    }
+}
+template <> inline void column<6>(device const uchar* b, threadgroup half4* o) {
+    device const ushort* e = (device const ushort*)b; float d = float(as_type<half>(e[104])); const uint n = 0x0f0f0f0f, k = 0x30303030;
+    half4 s[4]; { ushort4 u0 = ushort4(*(device const packed_ushort4*)(e + 96)), u1 = ushort4(*(device const packed_ushort4*)(e + 100)); s[0] = half4(float4(as_type<char4>(u0.xy)) * d); s[1] = half4(float4(as_type<char4>(u0.zw)) * d); s[2] = half4(float4(as_type<char4>(u1.xy)) * d); s[3] = half4(float4(as_type<char4>(u1.zw)) * d); }
+    for (uint j = 0; j < 2; j++) {
+        #pragma unroll
+        for (uint c = 0; c < 2; c++) {
+            uint2 x[2], y[2], h[2];
+            #pragma unroll
+            for (uint i = 0; i < 2; i++) { x[i] = as_type<uint2>(ushort4(*(device const packed_ushort4*)(e + j * 32 + c * 8 + i * 4))); y[i] = as_type<uint2>(ushort4(*(device const packed_ushort4*)(e + j * 32 + 16 + c * 8 + i * 4))); h[i] = as_type<uint2>(ushort4(*(device const packed_ushort4*)(e + 64 + j * 16 + c * 8 + i * 4))); }
+            half q0 = s[j * 2][c], q1 = s[j * 2][2 + c], q2 = s[j * 2 + 1][c], q3 = s[j * 2 + 1][2 + c]; threadgroup half4* r = o + j * 32 + c * 4;
+            #pragma unroll
+            for (uint i = 0; i < 4; i++) {
+                uint X = x[i / 2][i % 2], Y = y[i / 2][i % 2], H = h[i / 2][i % 2];
+                r[i] = (half4(as_type<uchar4>((X & n) | ((H << 4) & k))) - 32.0h) * q0; r[8 + i] = (half4(as_type<uchar4>((Y & n) | ((H << 2) & k))) - 32.0h) * q1;
+                r[16 + i] = (half4(as_type<uchar4>(((X >> 4) & n) | (H & k))) - 32.0h) * q2; r[24 + i] = (half4(as_type<uchar4>(((Y >> 4) & n) | ((H >> 2) & k))) - 32.0h) * q3;
+            }
+        }
+    }
+}
+template <> inline void column<8>(device const uchar* b, threadgroup half4* o) {
+    for (uint j = 0; j < 8; j++) { device const uchar* c = b + j * 34; half s = as_type<half>(ushort(c[0] | (ushort(c[1]) << 8))); for (uint i = 0; i < 8; i++) o[j * 8 + i] = half4(char4(*(device const packed_char4*)(c + 2 + i * 4))) * s; }
+}
+// the same product for many rows: 32 columns of the table are widened a block at a time next to the card's own multiplier, for up to three tiles of R rows
+#if TENSOR
+template <int K, int R, bool top> ROOM(32) kernel void tiled(device half* x [[buffer(0)]], device const uchar* w [[buffer(1)]], device float* y [[buffer(2)]], constant Pk& p [[buffer(3)]], threadgroup half4* t [[threadgroup(0)]], threadgroup float* c [[threadgroup(1)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    typedef dextents<int, 2> E; typedef extents<int, 32, R> F;
+    uint blocks = p.k / 256, all = (p.m + R - 1) / R, first = tg.y * 3, some = min(all - first, 3u);
+    tensor<device half, E, tensor_inline> A(x, E(p.k, all * R), array<int, 2>{1, p.k});
+    tensor<threadgroup half, extents<int, 256, 32>, tensor_inline> B((threadgroup half*)t, extents<int, 256, 32>());
+    constexpr auto d = matmul2d_descriptor(R, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<1>> op;
+    for (uint i = 0; i < some * R; i++) c[i * 32 + lane] = 0;
+    for (uint b = 0; b < blocks; b++) {
+        column<K>(w + ((tg.x * 32 + lane) * blocks + b) * uint(p.size), t + lane * 64);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < some; j++) { tensor<threadgroup float, F, tensor_inline> C(c + j * R * 32, F()); auto a = A.template slice<256, R>(int(b) * 256, int(first + j) * R); op.run(a, B, C); }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < some * R; i++) {
+        uint r = first * R + i; if (r >= uint(p.m)) break;
+        float v = c[i * 32 + lane];
+        if (top) { float m = simd_max(v); uint at = simd_min(v == m ? tg.x * 32 + lane : 0xffffffffu); if (lane == 0) { device float2* o = (device float2*)y + r * (uint(p.n) / 32) + tg.x; *o = float2(m, float(at)); } }
+        else y[r * p.n + tg.x * 32 + lane] = v;
+    }
+}
+#else
+// 16 columns are widened a block at a time (8 KB), one lane each, and the sums never leave the registers
+template <int K, int R, int C> inline void grow(device const half* x, int k, device const uchar* w, int size, threadgroup half4* t, threadgroup float* o, uint lane) {
+    Square a[R][C]; for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) a[r][c] = Square(0);
+    int blocks = k / 256; threadgroup const half* tw = (threadgroup const half*)t;
+    for (int b = 0; b < blocks; b++) {
+        if (lane < uint(C) * 8) column<K>(w + (int(lane) * blocks + b) * size, t + lane * 64);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int s = 0; s < 256; s += 8) {
+            simdgroup_half8x8 u[R], v[C];
+            UNROLL for (int r = 0; r < R; r++) simdgroup_load(u[r], x + r * 8 * k + b * 256 + s, k);
+            UNROLL for (int c = 0; c < C; c++) simdgroup_load(v[c], tw + c * 2048 + s, 256, ulong2(0), true);
+            UNROLL for (int r = 0; r < R; r++) UNROLL for (int c = 0; c < C; c++) simdgroup_multiply_accumulate(a[r][c], u[r], v[c], a[r][c]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) simdgroup_store(a[r][c], o + r * 256 + c * 8, 32);
+}
+template <int K, int R, bool top> ROOM(32) kernel void tiled(device const half* x [[buffer(0)]], device const uchar* w [[buffer(1)]], device float* y [[buffer(2)]], constant Pk& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half4 t[1024]; threadgroup float o[R * 32];
+    int blocks = p.k / 256;
+    for (int j = 0; j < 3; j++) {
+        int r0 = (int(tg.y) * 3 + j) * R; if (r0 >= p.m) break;
+        for (int side = 0; side < 2; side++) grow<K, R / 8, 2>(x + r0 * p.k, p.k, w + (int(tg.x) * 32 + side * 16) * blocks * p.size, p.size, t, o + side * 16, lane);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < R && r0 + i < p.m; i++) {
+            int r = r0 + i; float v = o[i * 32 + int(lane)];
+            if (top) { float m = simd_max(v); uint at = simd_min(v == m ? tg.x * 32 + lane : 0xffffffffu); if (lane == 0) { device float2* z = (device float2*)y + r * (p.n / 32) + int(tg.x); *z = float2(m, float(at)); } }
+            else y[r * p.n + int(tg.x) * 32 + int(lane)] = v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
+#if TENSOR
+#define TILED_X device
+#define TILED_T , threadgroup half4*, threadgroup float*
+#else
+#define TILED_X device const
+#define TILED_T
+#endif
+#define TILED(K, R, T, N) template [[host_name(N)]] kernel void tiled<K, R, T>(TILED_X half*, device const uchar*, device float*, constant Pk& TILED_T, uint2, uint);
+TILED(4, 32, false, "t4") TILED(5, 32, false, "t5") TILED(6, 32, false, "t6") TILED(8, 32, false, "t8") TILED(6, 32, true, "t6top")
+TILED(4, 16, false, "s4") TILED(5, 16, false, "s5") TILED(6, 16, false, "s6") TILED(8, 16, false, "s8") TILED(6, 16, true, "s6top")
+// the best of every 32 numbers, with its place
+ROOM(32) kernel void crest(device const float* x [[buffer(0)]], device float2* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    float v = x[tg.x * 32 + lane], m = simd_max(v); uint at = simd_min(v == m ? tg.x * 32 + lane : 0xffffffffu); if (lane == 0) y[tg.x] = float2(m, float(at));
+}
+// the likeliest piece for each row, from the best of each of p.a tiles
+ROOM(32) kernel void pick(device const float2* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    float2 b = float2(-INFINITY, 0); for (uint i = lane; i < uint(p.a); i += 32) { float2 v = x[tg.x * p.a + i]; if (v.x > b.x) b = v; }
+    float m = simd_max(b.x), w = simd_min(b.x == m ? b.y : 1e9f); if (lane == 0) y[tg.x] = w;
+}
+// ---- whisper: weights of 5 bits in blocks of 32 (22 bytes)
+template <> inline void widen<50>(device const uchar* b, uint lane, thread half4& u, thread half4& v) {
+    device const uchar* c = b + lane / 4 * 22; uint g = lane % 4, s = g / 2 * 4; half sc = as_type<half>(ushort(c[0] | (ushort(c[1]) << 8))); uint h = c[2 + g];
+    device const packed_uchar4* q = (device const packed_uchar4*)(c + 6 + g % 2 * 8);
+    u = (low(uchar4(q[0]), s) + select(half4(-16), half4(0), (uint4(h) & uint4(1, 2, 4, 8)) != 0)) * sc; v = (low(uchar4(q[1]), s) + select(half4(-16), half4(0), (uint4(h) & uint4(16, 32, 64, 128)) != 0)) * sc;
+}
+template [[host_name("p50one")]] kernel void packed<50, 1>(device const half4*, device const uchar*, device float*, constant Pk&, uint2, uint);
+template [[host_name("p50many")]] kernel void packed<50, 8>(device const half4*, device const uchar*, device float*, constant Pk&, uint2, uint);
+// a whole table made of halves, once for the many rows that follow; p.a columns of p.b numbers
+ROOM(32) kernel void unpack50(device const uchar* w [[buffer(0)]], device half4* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint blocks = p.b / 256; for (uint b = 0; b < blocks; b++) { half4 u, v; uint at = tg.x * blocks + b; widen<50>(w + at * 176, lane, u, v); y[at * 64 + lane * 2] = u; y[at * 64 + lane * 2 + 1] = v; }
+}
+// a table of 16 bits laid out [out][in][step] put as [out][step][in]
+ROOM(256) kernel void relay(device const half* w [[buffer(0)]], device half* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH uint n = p.b, o = i / (n * 3), r = i % (n * 3); y[i] = w[o * n * 3 + r % n * 3 + r / n]; }
+// y = x * w + b with halves; the rows of x start p.step numbers apart and may overlap
+struct Mulh { int m, k, n, step; };
+#if TENSOR
+ROOM(32) kernel void mulh(device half* x [[buffer(0)]], device half* w [[buffer(1)]], device float* y [[buffer(2)]], device const float* b [[buffer(3)]], constant Mulh& p [[buffer(4)]], TG, LANE) {
+    typedef dextents<int, 2> E;
+    tensor<device half, E, tensor_inline> A(x, E(p.k, p.m), array<int, 2>{1, p.step}); tensor<device half, E, tensor_inline> B(w, E(p.k, p.n), array<int, 2>{1, p.k}); tensor<device float, E, tensor_inline> C(y, E(p.n, p.m), array<int, 2>{1, p.n});
+    constexpr auto d = matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), false, true, false); matmul2d<d, execution_simdgroups<1>> op;
+    auto a = A.slice(0, int(tg.y) * 32); auto q = B.slice(0, int(tg.x) * 32); auto c = C.slice(int(tg.x) * 32, int(tg.y) * 32); op.run(a, q, c);
+    threadgroup_barrier(mem_flags::mem_device);
+    int j = int(tg.x * 32 + lane); if (j >= p.n) return; for (int r = int(tg.y) * 32; r < min(int(tg.y) * 32 + 32, p.m); r++) y[r * p.n + j] += b[j];
+}
+#else
+ROOM(32) kernel void mulh(device const half* x [[buffer(0)]], device const half* w [[buffer(1)]], device float* y [[buffer(2)]], device const float* b [[buffer(3)]], constant Mulh& p [[buffer(4)]], TG, LANE) {
+    threadgroup float o[1024]; int r0 = int(tg.y) * 32, q0 = int(tg.x) * 32, l = int(lane), rows = min(p.m - r0, 32), cols = min(p.n - q0, 32);
+    x += r0 * p.step; w += q0 * p.k;
+    if (cols == 32 && p.k % 8 == 0) squares<4>((rows + 7) / 8, x, p.step, w, p.k, o, 32); else leftover(x, p.step, w, p.k, 1, p.k, 0, rows, 0, cols, o, 32, lane);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (l < cols) for (int r = 0; r < rows; r++) y[(r0 + r) * p.n + q0 + l] = o[r * 32 + l] + b[q0 + l];
+}
+#endif
+inline float bell(float x) { float a = fabs(x) * 0.7071067811865475f, t = 1.0f / (1.0f + 0.3275911f * a), e = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-a * a); return 0.5f * x * (1.0f + copysign(e, x)); }
+ROOM(256) kernel void gelu(device const float* x [[buffer(0)]], device half* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = half(bell(x[i])); }
+// each head looks at every row at once, 64 at a time, keeping its sums in proportion as it goes. p.a rows, p.b numbers, heads of 64
+#if TENSOR
+ROOM(32) kernel void gaze(device half* q [[buffer(0)]], device half* k [[buffer(1)]], device half* v [[buffer(2)]], device half* y [[buffer(3)]], constant P4& p [[buffer(4)]], threadgroup float* s [[threadgroup(0)]], threadgroup half* e [[threadgroup(1)]], threadgroup float* o [[threadgroup(2)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    typedef dextents<int, 2> E; int n = p.a, all = (n + 63) / 64 * 64, h = int(tg.x) * 64;
+    tensor<device half, E, tensor_inline> Q(q + h, E(64, all), array<int, 2>{1, p.b}), K(k + h, E(64, all), array<int, 2>{1, p.b}), V(v + h, E(64, all), array<int, 2>{1, p.b});
+    typedef extents<int, 64, 32> F; tensor<threadgroup float, F, tensor_inline> S(s, F()), O(o, F()); tensor<threadgroup half, F, tensor_inline> W(e, F());
+    constexpr auto d0 = matmul2d_descriptor(32, 64, 64, false, true, false); matmul2d<d0, execution_simdgroups<1>> ask;
+    constexpr auto d1 = matmul2d_descriptor(32, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate); matmul2d<d1, execution_simdgroups<1>> take;
+    float peak = -INFINITY, sum = 0; threadgroup float2* so = (threadgroup float2*)(s + lane * 64); threadgroup half2* eo = (threadgroup half2*)(e + lane * 64); threadgroup float2* oo = (threadgroup float2*)(o + lane * 64);
+    for (int i = 0; i < 32; i++) oo[i] = 0;
+    auto a = Q.template slice<64, 32>(0, int(tg.y) * 32);
+    for (int b = 0; b < all; b += 64) {
+        auto kb = K.template slice<64, 64>(0, b); ask.run(a, kb, S); simdgroup_barrier(mem_flags::mem_threadgroup);
+        float m = peak; for (int i = 0; i < 32; i++) { float2 u = so[i] * 0.125f; if (b + i * 2 >= n) u.x = -INFINITY; if (b + i * 2 + 1 >= n) u.y = -INFINITY; so[i] = u; m = max(m, max(u.x, u.y)); }
+        float f = exp(peak - m); sum *= f; for (int i = 0; i < 32; i++) { oo[i] *= f; float2 u = exp(so[i] - m); eo[i] = half2(u); sum += u.x + u.y; } peak = m;
+        simdgroup_barrier(mem_flags::mem_threadgroup); auto vb = V.template slice<64, 64>(0, b); take.run(W, vb, O); simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    int r = int(tg.y) * 32 + int(lane); if (r < n) { device half2* z = (device half2*)(y + r * p.b + h); for (int i = 0; i < 32; i++) z[i] = half2(oo[i] / sum); }
+}
+#else
+// little shared memory (6 KB) lets many heads run side by side: 16 rows at a time, 32 keys at a time, all sums in place
+ROOM(32) kernel void gaze(device const half* q [[buffer(0)]], device const half* k [[buffer(1)]], device const half* v [[buffer(2)]], device half* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s[512], o[1024]; int n = p.a, all = (n + 31) / 32 * 32, h = int(tg.x) * 64, wide = p.b, me = int(lane) / 2, part = int(lane) % 2;
+    threadgroup float4* so = (threadgroup float4*)(s + me * 32 + part * 16); threadgroup float4* oo = (threadgroup float4*)(o + me * 64 + part * 32);
+    for (int half_ = 0; half_ < 2; half_++) {
+        int r0 = int(tg.y) * 32 + half_ * 16; if (r0 >= n) return;
+        device const half* mine = q + h + r0 * wide; float peak = -INFINITY, sum = 0;
+        UNROLL for (int i = 0; i < 8; i++) oo[i] = 0;
+        for (int b = 0; b < all; b += 32) {
+            direct<2, 4>(mine, wide, k + h + b * wide, 64, wide, s, 32);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float4 u[4]; float m = -INFINITY;
+            UNROLL for (int i = 0; i < 4; i++) { u[i] = select(so[i] * 0.125f, float4(-INFINITY), int4(b + part * 16 + i * 4) + int4(0, 1, 2, 3) >= n); m = max(m, max(max(u[i].x, u[i].y), max(u[i].z, u[i].w))); }
+            // the two lanes of a row must agree on its peak
+            m = max(peak, max(m, simd_shuffle_xor(m, 1))); float f = exp(peak - m); sum *= f; peak = m;
+            UNROLL for (int i = 0; i < 8; i++) oo[i] *= f;
+            UNROLL for (int i = 0; i < 4; i++) { float4 e = exp(u[i] - m); so[i] = e; sum += dot(e, float4(1)); }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            Square w[2][4]; device const half* vv = v + h + b * wide;
+            UNROLL for (int r = 0; r < 2; r++) UNROLL for (int c = 0; c < 4; c++) simdgroup_load(w[r][c], s + r * 256 + c * 8, 32);
+            for (int side = 0; side < 64; side += 32) {
+                Square a[2][4]; UNROLL for (int r = 0; r < 2; r++) UNROLL for (int c = 0; c < 4; c++) simdgroup_load(a[r][c], o + r * 512 + side + c * 8, 64);
+                UNROLL for (int j = 0; j < 4; j++) UNROLL for (int c = 0; c < 4; c++) { simdgroup_half8x8 z; simdgroup_load(z, vv + j * 8 * wide + side + c * 8, wide); UNROLL for (int r = 0; r < 2; r++) simdgroup_multiply_accumulate(a[r][c], w[r][j], z, a[r][c]); }
+                UNROLL for (int r = 0; r < 2; r++) UNROLL for (int c = 0; c < 4; c++) simdgroup_store(a[r][c], o + r * 512 + side + c * 8, 64);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        sum += simd_shuffle_xor(sum, 1);
+        if (r0 + me < n) { device half4* z = (device half4*)(y + (r0 + me) * wide + h + part * 32); UNROLL for (int i = 0; i < 8; i++) z[i] = half4(oo[i] / sum); }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
+// a few rows of questions, one by one, over p.b rows (p.c 0) or the p.b rows before and themselves (p.c 1)
+ROOM(32) kernel void glance(device const float4* q [[buffer(0)]], device const half4* k [[buffer(1)]], device const half4* v [[buffer(2)]], device half4* y [[buffer(3)]], constant P4& p [[buffer(4)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p.c ? p.b + tg.y + 1 : p.b, h = tg.x * 16, i = lane % 16; float4 a = q[tg.y * 320 + h + i], o = 0; float peak = -INFINITY, sum = 0;
+    // sixteen lanes hold one head: every lane sums its own part, then all agree
+    for (uint j = 0; j < n; j++) { bool mine = lane < 16; float s = simd_sum(mine ? dot(a, float4(k[j * 320 + h + i])) : 0.0f) * 0.125f, m = max(peak, s), f = exp(peak - m), e = exp(s - m); o = o * f + float4(v[j * 320 + h + i]) * e; sum = sum * f + e; peak = m; }
+    if (lane < 16) y[tg.y * 320 + h + i] = half4(o / sum);
+}
+ROOM(256) kernel void widen_half(device const half* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = float(x[i]); }
+// ---- kokoro. A table given as direction and length: y[o][step][in] = v[o][in][step] * g / |v|; p.a rows, p.b in, p.c steps, p.d whether a length is given
+ROOM(32) kernel void brew(device const float* v [[buffer(0)]], device const float* g [[buffer(1)]], device half* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p.b * p.c, C = p.b, K = p.c, o = tg.x; device const float* w = v + o * n; float s = 0; if (p.d) for (uint i = lane; i < n; i += 32) s += w[i] * w[i];
+    float k = p.d ? g[o] * rsqrt(simd_sum(s)) : 1.0f; for (uint i = lane; i < n; i += 32) y[o * n + i % K * C + i / K] = half(w[i] * k);
+}
+// the same for a step up: every input row gives p.c / 2 rows of p.b; p.a in
+ROOM(32) kernel void brew_up(device const float* v [[buffer(0)]], device const float* g [[buffer(1)]], device half* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, uint lane [[thread_index_in_simdgroup]]) {
+    uint C = p.a, O = p.b, K = p.c, S = K / 2, n = O * K, c = tg.x; device const float* w = v + c * n; float s = 0; for (uint i = lane; i < n; i += 32) s += w[i] * w[i];
+    float k = g[c] * rsqrt(simd_sum(s)); for (uint i = lane; i < n; i += 32) { uint o = i / K, j = i % K; y[(j % S * O + o) * 2 * C + (j < S ? C + c : c)] = half(w[i] * k); }
+}
+// a row t may be kept apart by phases: it sits at t % D * L + t / D. Sums of 256 rows for 32 columns; p.a rows, p.b columns, p.c L, p.d D
+ROOM(32) kernel void tally(device const float* x [[buffer(0)]], device float2* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) {
+    uint c = tg.x * 32 + lane, C = p.b, L = p.c, D = p.d; if (c >= C) return; float2 s = 0;
+    for (uint t = tg.y * 256; t < min(tg.y * 256 + 256, uint(p.a)); t++) { float v = x[(t % D * L + t / D) * C + c]; s += float2(v, v * v); }
+    y[tg.y * C + c] = s;
+}
+ROOM(32) kernel void settle(device const float2* x [[buffer(0)]], device float2* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) {
+    uint c = tg.x * 32 + lane, C = p.b; if (c >= C) return; float2 s = 0; for (uint i = 0; i < (uint(p.a) + 255) / 256; i++) s += x[i * C + c];
+    s /= float(p.a); y[c] = float2(s.x, rsqrt(max(s.y - s.x * s.x, 0.0f) + 1e-5f));
+}
+// evens out each column, gives it the style, bends it, and lays it for the next product: p.a numbers out, p.b columns, p.c rows, p.d L in, p.e D in, p.f L out, p.g D out, p.h empty rows at each side (+256: bent by a sine)
+ROOM(256) kernel void dress(device const float* x [[buffer(0)]], device const float2* m [[buffer(1)]], device const float* s [[buffer(2)]], device const float* al [[buffer(3)]], device half* y [[buffer(4)]], constant P4& p [[buffer(5)]], TG, LANE) { EACH
+    uint C = p.b, j = i / C, c = i % C, f = j / p.f; int q = int(j % p.f) - (p.h & 255); uint t = f + p.g * q; if (q < 0 || t >= uint(p.c)) { y[i] = 0; return; }
+    float v = (x[(t % p.e * p.d + t / p.e) * C + c] - m[c].x) * m[c].y * (1.0f + s[c]) + s[C + c];
+    if (p.h & 256) { float a = al[c], z = sin(a * v); v += z * z / a; } else if (v < 0) v *= 0.2f;
+    y[i] = half(v);
+}
+// every row twice, smoothed column by column; one empty row at each side. p.a numbers out, p.b columns, p.c rows in
+ROOM(256) kernel void twice(device const half* x [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]], device const float* b [[buffer(3)]], constant P4& p [[buffer(4)]], TG, LANE) { EACH
+    uint C = p.b, c = i % C; int t = int(i / C) - 1, a = t / 2; if (t < 0 || t >= 2 * p.c) { y[i] = 0; return; }
+    device const half* k = w + c * 3; y[i] = half(b[c]) + (t % 2 == 0 ? x[a * C + c] * k[1] : x[a * C + c] * k[2] + (a + 1 < p.c ? x[(a + 1) * C + c] * k[0] : 0.0h));
+}
+// a branch and the straight way (each of its rows p.c times) put together; p.b columns
+ROOM(256) kernel void rejoin(device const float* x [[buffer(0)]], device const float* z [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) { EACH uint C = p.b; y[i] = (x[i] + z[i / C / p.c * C + i % C]) * 0.70710678118654752f; }
+// rows side by side: p.b columns, then p.c
+ROOM(256) kernel void beside(device const float* x [[buffer(0)]], device const float* z [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) { EACH uint A = p.b, B = p.c, r = i / (A + B), c = i % (A + B); y[i] = c < A ? x[r * A + c] : z[r * B + c - A]; }
+// y = x, less where negative (p.b thousandths), with p.d empty rows before and after; p.c columns, p.e rows
+ROOM(256) kernel void limp(device const float* x [[buffer(0)]], device half* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH int j = int(i) - p.d * p.c; float v = j < 0 || j >= p.e * p.c ? 0.0f : x[j]; y[i] = half(v < 0 ? v * float(p.b) / 1000.0f : v); }
+inline float2 dice(uint n) { uint2 h = uint2(n * 0x9E3779B1u ^ 0x5bd1e995u, n * 0x85EBCA77u + 0x27d4eb2fu); h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 12; h *= 0x297a2d39u; h ^= h >> 15; h.x += h.y * 0x9E3779B1u; h.x ^= h.x >> 13; return (float2(h) + 0.5f) * 2.3283064365386963e-10f; }
+// the hum of the voice: nine sines and a little breath. f holds turns so far and turns in this step, and the pitch; p.b steps of 300; p.c no breath
+ROOM(256) kernel void hum(device const float4* f [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]], constant P4& p [[buffer(3)]], TG, LANE) { EACH
+    float at = (float(i) + 0.5f) / 300.0f - 0.5f; int a = clamp(int(floor(at)), 0, p.b - 1), b = min(a + 1, p.b - 1); float u = at < 0 ? 0.0f : at - floor(at), turn = f[a].x + (b > a ? u * f[b].y : 0.0f), s = w[9];
+    bool on = f[i / 300].z > 10.0f; if (on) for (int h = 0; h < 9; h++) s += w[h] * 0.1f * sin(6.283185307179586f * fract(turn * float(h + 1)));
+    float2 d = dice(i); if (!p.c) s += w[10] * (on ? 0.003f : 0.1f / 3.0f) * sqrt(-2.0f * log(d.x)) * cos(6.283185307179586f * d.y); else for (int h = 0; h < 9; h++) s += w[h] * (on ? 0.003f : 0.1f / 3.0f) * sin(12.9898f * float(i % 1000)); y[i] = tanh(s);
+}
+// strength and turn of eleven tones every 5 samples: 22 numbers a row, p.d empty rows at each side; p.b samples, p.c rows
+ROOM(32) kernel void tones(device const float* x [[buffer(0)]], device half* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) {
+    int j = int(tg.x * 32 + lane), r = j - p.d; if (j >= p.a) return; if (r < 0 || r >= p.c) { for (int k = 0; k < 22; k++) y[j * 22 + k] = 0; return; }
+    float v[20]; for (int i = 0; i < 20; i++) { int q = r * 5 - 10 + i; if (q < 0) q = -q; if (q >= p.b) q = 2 * p.b - 2 - q; v[i] = x[q] * (0.5f - 0.5f * cos(0.3141592653589793f * float(i))); }
+    for (int k = 0; k <= 10; k++) { float a = 0, b = 0; for (int i = 0; i < 20; i++) { float g = 0.3141592653589793f * float(k * i % 20); a += v[i] * cos(g); b -= v[i] * sin(g); } if (k % 10 == 0) b = 0; y[j * 22 + k] = half(sqrt(a * a + b * b)); y[j * 22 + 11 + k] = half(b == 0 ? (a < 0 ? 3.141592653589793f : 0.0f) : atan2(b, a)); }
+}
+// back from tones to sound: p.b rows
+ROOM(256) kernel void bloom(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH
+    int t = int(i) + 10; float s = 0, w = 0; for (int r = max(t / 5 - 3, 0); r <= min(t / 5, p.b - 1); r++) { int n = t - r * 5; device const float* v = x + r * 22; float h = 0.5f - 0.5f * cos(0.3141592653589793f * float(n)), a = 0;
+        for (int k = 0; k <= 10; k++) a += (k % 10 ? 2.0f : 1.0f) * exp(v[k]) * (k % 10 ? cos(sin(v[11 + k]) + 0.3141592653589793f * float(k * n % 20)) : cos(sin(v[11 + k])) * (k == 10 && n % 2 ? -1.0f : 1.0f)); s += a / 20.0f * h; w += h * h; }
+    y[i] = s / w;
+}
+ROOM(256) kernel void third(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant P4& p [[buffer(2)]], TG, LANE) { EACH y[i] = x[i] / 3.0f; }
+"#
