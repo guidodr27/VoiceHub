@@ -313,7 +313,9 @@ fn Scribe.ask_write(mut s: Scribe) needs { Metal, std.sys.Process } {
     if s.asked { open_url(Metal.m1(cls(c"NSURL"), sel(c"URLWithString:"), tx("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))); return }
     s.asked = true
     try { let _ = std.sys.Process.run_status(std.sys.Command { args: ["reset", "Accessibility", "tech.indexedai.voicehub"], ..std.sys.command("/usr/bin/tccutil") })? } catch { std.sys.IoError { .. } => {} }
-    let _ = Metal.ask_press()
+    // the other call, CGRequestPostEventAccess, stays silent in an app that was told no since it was opened
+    let yes = Metal.m1(cls(c"NSNumber"), sel(c"numberWithBool:"), 1)
+    let _ = Metal.trusted_or_ask(Metal.m2(cls(c"NSDictionary"), sel(c"dictionaryWithObject:forKey:"), yes, tx("AXTrustedCheckOptionPrompt")))
 }
 
 /// Half a second of listening, so that the Mac asks for the permission if it has to.
@@ -373,7 +375,10 @@ fn scribe(home: str, res: str, talk: std.sync.Mutex<Talk>, sign: Sign, probe: st
             bad = s.open(which, clean)
             seen = turn
             let able = s.able()
-            talk.with { mut t => { t.ready = true; t.able = able; t.note = bad.clone() } }
+            let used = false
+            talk.with { mut t => { t.ready = true; t.able = able; t.note = bad.clone(); used = !t.said.is_empty() } }
+            // who already dictates is asked at once: after an update the old yes counts for nothing
+            if able && used && key != 0 && !s.asked { s.ask_write() }
         }
         let voice = ""
         talk.with { mut t => { voice = t.voice.clone(); t.voice = "" } }

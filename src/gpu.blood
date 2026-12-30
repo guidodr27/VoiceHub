@@ -57,7 +57,7 @@ shareable extern service Metal {
     fn key_post(at: i32, e: u64) = "CGEventPost"
     fn may_press() -> u64 = "CGPreflightPostEventAccess"
     fn trusted() -> u64 = "AXIsProcessTrusted"
-    fn ask_press() -> u64 = "CGRequestPostEventAccess"
+    fn trusted_or_ask(how: u64) -> u64 = "AXIsProcessTrustedWithOptions"
     fn let_go(o: u64) = "CFRelease"
     fn nap(us: u32) -> i32 = "usleep"
     fn many(order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, a: f32, @ptr x: [f32], lx: i32, @ptr y: [f32], ly: i32, b: f32, @ptr mut z: [f32], lz: i32) = "cblas_sgemm"
